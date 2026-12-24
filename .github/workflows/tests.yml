@@ -1,0 +1,58 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    # Client unit tests: standard library only, no server or git-annex.
+    name: client (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -W error::ResourceWarning -m unittest discover -s client/tests -v
+      - name: Package installs and runs
+        run: |
+          python -m pip install ./client
+          tdata --version
+
+  server:
+    # Builds the image and runs the real compose file with podman.
+    name: server integration (podman)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install git-annex, Xvfb and Tkinter
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git-annex xvfb python3-tk python3-pip
+      - name: Install podman-compose
+        run: python3 -m pip install --user --break-system-packages podman-compose
+      - name: Versions
+        run: |
+          podman --version
+          ~/.local/bin/podman-compose --version
+          git annex version | head -1
+      - name: Integration test
+        run: |
+          # System python3 (has Tkinter for the GUI check); podman-compose
+          # from ~/.local/bin.
+          export PATH="$HOME/.local/bin:$PATH"
+          python3 -m unittest discover -s tests -v

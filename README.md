@@ -321,6 +321,11 @@ missing.
 python3 -m unittest discover -s tests -v
 ```
 
+GitHub Actions ([.github/workflows/tests.yml](.github/workflows/tests.yml))
+runs the client tests on Linux, Windows and macOS (Python 3.9 and 3.13) and
+the integration test on Ubuntu, on every push to `main` and every pull
+request.
+
 `COO_TEST_SKIP_BUILD=1` reuses the last test image, and `COO_TEST_KEEP=1`
 leaves the containers and data in place for inspection. The GUI check
 needs Xvfb and Tkinter and is skipped without them.
