@@ -1,0 +1,247 @@
+#!/bin/bash
+# Keep a working-tree checkout of each gitolite repo under $WWW_ROOT, with
+# git-annex content present, so a plain web server can serve the files.
+#
+#   annex-checkout hook          from a hook inside a bare repo: queue a
+#                                background refresh of that repo
+#   annex-checkout queue REPO    queue a background refresh of REPO
+#   annex-checkout run REPO      refresh REPO now (foreground)
+#   annex-checkout all [--force] refresh every repo that changed since its
+#                                last refresh (all of them with --force), and
+#                                remove orphaned checkouts
+#
+# Refreshes of one repo are serialised with a lock; triggers that arrive
+# while a refresh runs are coalesced into one more pass.
+#
+# 'all' is cheap when nothing changed: it compares a fingerprint of each
+# bare repo (refs, httpshare config, git-annex journal) with the one saved
+# at the last refresh. Content uploaded with a bare 'git annex copy --to'
+# changes the git-annex branch or journal, so the periodic 'all' picks it
+# up even when no hook fired.
+#
+# Per-repo settings, from gitolite.conf ('config' lines, written into the
+# bare repo's git config):
+#   httpshare.enabled = true|false   (default: SHARE_DEFAULT)
+#   httpshare.branch  = <branch>     (default: the repo's HEAD, then main,
+#                                     then master)
+set -u
+umask 022
+
+ENV_FILE=${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}
+# shellcheck source=/dev/null
+. "$ENV_FILE"
+: "${WWW_ROOT:?}" "${REPO_BASE:?}" "${STATE_DIR:?}"
+SHARE_DEFAULT=${SHARE_DEFAULT:-true}
+# Seconds between unused-content cleanups of one checkout; 0 = never.
+DROP_UNUSED_INTERVAL=${DROP_UNUSED_INTERVAL:-86400}
+
+# Hooks run with GIT_DIR and friends pointing at the bare repo; clear them so
+# git commands below act on the directories we name.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null)
+
+mkdir -p "$STATE_DIR/pending" "$STATE_DIR/locks" "$STATE_DIR/fingerprint" \
+    "$STATE_DIR/cleanup"
+
+log() { printf '%s %s: %s\n' "$(date '+%F %T')" "${REPO:-*}" "$*"; }
+key_of() { printf '%s' "${1//\//%}"; }
+
+enabled() {
+    local v
+    v=$(git --git-dir="$1" config --bool httpshare.enabled 2>/dev/null) || v=$SHARE_DEFAULT
+    [ "$v" = true ]
+}
+
+# Changes whenever a push, an annex upload or a config change touches the repo.
+fingerprint() {
+    {
+        echo "share-default=$SHARE_DEFAULT"
+        git --git-dir="$1" for-each-ref --format='%(objectname) %(refname)'
+        git --git-dir="$1" config --get-regexp '^httpshare\.' 2>/dev/null
+        find "$1"/annex/journal* -type f -printf '%P %s %T@\n' 2>/dev/null | sort
+    } | sha1sum | cut -d' ' -f1
+}
+
+# Does REPO need a refresh? (cheap; used by 'all')
+needs_refresh() {
+    local repo=$1 bare="$REPO_BASE/$1.git" co="$WWW_ROOT/$1"
+    local fp="$STATE_DIR/fingerprint/$(key_of "$1")"
+    [ -f "$fp" ] || return 0
+    if enabled "$bare"; then
+        [ -d "$co/.git" ] || return 0
+    else
+        [ -e "$co" ] && return 0
+    fi
+    [ "$(fingerprint "$bare")" != "$(cat "$fp")" ]
+}
+
+remove_checkout() {
+    local co=$1 d
+    [ -e "$co" ] || return 0
+    case $co in "$WWW_ROOT"/?*) ;; *) log "refusing to remove $co"; return 1 ;; esac
+    # git-annex makes its object directories read-only.
+    chmod -R u+w "$co" && rm -rf "$co"
+    d=$(dirname "$co")
+    while [ "$d" != "$WWW_ROOT" ] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done
+}
+
+# Print the remote-tracking ref to check out, or fail if none exists yet.
+pick_ref() {
+    local bare=$1 c cands=()
+    c=$(git --git-dir="$bare" config httpshare.branch 2>/dev/null) && cands+=("$c")
+    c=$(git --git-dir="$bare" symbolic-ref --short HEAD 2>/dev/null) && cands+=("$c")
+    cands+=(main master)
+    for c in "${cands[@]}"; do
+        # 'git annex sync' may leave the newest state only on synced/<branch>.
+        for r in "refs/remotes/origin/$c" "refs/remotes/origin/synced/$c"; do
+            if git rev-parse -q --verify "$r^{commit}" >/dev/null; then
+                printf '%s\n' "$r"; return 0
+            fi
+        done
+    done
+    return 1
+}
+
+refresh() {
+    local bare="$REPO_BASE/$REPO.git" co="$WWW_ROOT/$REPO" ref
+    if [ ! -d "$bare" ]; then
+        [ -e "$co" ] && { log "repo is gone, removing checkout"; remove_checkout "$co"; }
+        rm -f "$STATE_DIR/fingerprint/$(key_of "$REPO")" \
+              "$STATE_DIR/cleanup/$(key_of "$REPO")"
+        return 1   # nothing to fingerprint
+    fi
+    if ! enabled "$bare"; then
+        [ -e "$co" ] && { log "sharing disabled, removing checkout"; remove_checkout "$co"; }
+        return 0
+    fi
+
+    if [ ! -d "$co/.git" ]; then
+        if [ -e "$co" ]; then log "ERROR: $co exists but is not a checkout"; return 1; fi
+        log "creating checkout"
+        mkdir -p "$co" &&
+            git -c init.defaultBranch=unused init -q "$co" &&
+            git -C "$co" remote add origin "$bare" || return 1
+    fi
+    cd "$co" || return 1
+    git fetch -q --prune origin || { log "ERROR: fetch failed"; return 1; }
+
+    local annex=false
+    git rev-parse -q --verify refs/remotes/origin/git-annex >/dev/null && annex=true
+
+    if $annex && [ -z "$(git config annex.uuid)" ]; then
+        # private: this clone never appears in the repo's git-annex branch.
+        # hardlink/thin: share content with the bare repo instead of copying.
+        git config annex.private true
+        git config annex.hardlink true
+        git config annex.thin true
+        git annex init -q "http checkout" || { log "ERROR: git annex init failed"; return 1; }
+    fi
+
+    if ! ref=$(pick_ref "$bare"); then
+        log "no branch to check out yet"
+        return 0
+    fi
+    git -c advice.detachedHead=false checkout -q -f --detach "$ref" &&
+        git clean -q -ffd || { log "ERROR: checkout of $ref failed"; return 1; }
+
+    if $annex; then
+        # Files whose content the server does not have yet stay missing
+        # (broken links -> 404) until a later push delivers them.
+        git annex get -q --from origin . 2>&1 | grep -v '^$' | sed 's/^/  /'
+        # Content no branch uses any more (old versions). The bare repo keeps
+        # it; this only tidies the web copy, and the scan is the slow part
+        # of a refresh, so do it rarely.
+        local stamp="$STATE_DIR/cleanup/$(key_of "$REPO")"
+        if [ "$DROP_UNUSED_INTERVAL" -gt 0 ] &&
+           { [ ! -f "$stamp" ] ||
+             [ $(( $(date +%s) - $(stat -c %Y "$stamp") )) -ge "$DROP_UNUSED_INTERVAL" ]; }; then
+            git annex unused -q >/dev/null 2>&1 &&
+                git annex dropunused -q --force all >/dev/null 2>&1
+            touch "$stamp"
+        fi
+    fi
+    log "checkout at $(git rev-parse --short HEAD) ($ref)"
+    return 0
+}
+
+# Refresh REPO, coalescing concurrent requests via the pending flag.
+run() {
+    REPO=$1
+    local k pend lock rc fp
+    k=$(key_of "$REPO")
+    pend=$STATE_DIR/pending/$k
+    lock=$STATE_DIR/locks/$k
+    touch "$pend"
+    while [ -e "$pend" ]; do
+        (
+            flock -n 9 || exit 75
+            while [ -e "$pend" ]; do
+                rm -f "$pend"
+                # Fingerprint before refreshing: anything that lands during
+                # the refresh makes the next 'all' look again.
+                fp=$(fingerprint "$REPO_BASE/$REPO.git" 2>/dev/null)
+                if refresh; then
+                    printf '%s\n' "$fp" > "$STATE_DIR/fingerprint/$k"
+                else
+                    rm -f "$STATE_DIR/fingerprint/$k"
+                fi
+            done
+            exit 0
+        ) 9>"$lock"
+        rc=$?
+        # Lock held elsewhere: that process will see our pending flag.
+        [ $rc -eq 75 ] && break
+    done
+    return 0
+}
+
+queue() {
+    touch "$STATE_DIR/pending/$(key_of "$1")"
+    setsid -f "$0" run "$1" </dev/null >>"$STATE_DIR/log" 2>&1
+}
+
+valid_repo() {
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._@/+-]*$ ]] && [[ $1 != *..* ]]
+}
+
+case "${1:-}" in
+    hook)
+        gitdir=$(cd "$(git rev-parse --git-dir)" && pwd -P) || exit 0
+        base=$(cd "$REPO_BASE" && pwd -P) || exit 0
+        case $gitdir in "$base"/*.git) ;; *) exit 0 ;; esac
+        repo=${gitdir#"$base"/}
+        repo=${repo%.git}
+        [ "$repo" = gitolite-admin ] && exit 0
+        valid_repo "$repo" || exit 0
+        queue "$repo"
+        ;;
+    queue|run)
+        valid_repo "${2:-}" || { echo "usage: $0 $1 REPO" >&2; exit 2; }
+        "$1" "$2"
+        ;;
+    all)
+        force=false
+        [ "${2:-}" = --force ] && force=true
+        base=$(cd "$REPO_BASE" && pwd -P) || exit 1
+        find "$base" -type d -name '*.git' -prune -print | sort |
+        while read -r gitdir; do
+            repo=${gitdir#"$base"/}
+            repo=${repo%.git}
+            [ "$repo" = gitolite-admin ] && continue
+            valid_repo "$repo" || continue
+            $force || needs_refresh "$repo" || continue
+            run "$repo"
+        done
+        # Checkouts whose repo no longer exists.
+        find "$WWW_ROOT" -mindepth 2 -type d -name .git -prune -print 2>/dev/null |
+        while read -r g; do
+            repo=${g%/.git}
+            repo=${repo#"$WWW_ROOT"/}
+            [ -d "$base/$repo.git" ] || run "$repo"
+        done
+        ;;
+    *)
+        sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0" >&2
+        exit 2
+        ;;
+esac

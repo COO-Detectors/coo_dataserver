@@ -1,0 +1,144 @@
+#!/bin/bash
+# Container entrypoint: prepare /data, set up gitolite, run sshd.
+#
+# Environment:
+#   ADMIN_KEY        public key text for the gitolite admin (first start only)
+#   ADMIN_KEY_FILE   or a path to that key inside the container
+#   ADMIN_NAME       gitolite name for that key (default: admin)
+#   GIT_UID/GIT_GID  remap the git user's uid/gid to match host ownership
+#   SHARE_DEFAULT    true/false: publish a checkout for repos without an
+#                    explicit 'config httpshare.enabled' (default: true)
+#   DROP_UNUSED_INTERVAL  seconds between removals of old content from each
+#                    web checkout, 0 = never (default: 86400 = daily)
+#   RESYNC_INTERVAL  seconds between checks of all repos for changes the
+#                    hooks missed, e.g. 'git annex copy --to' without a push;
+#                    0 = off (default: 600). Unchanged repos cost very little.
+#   GITOLITE_MANAGE_RC  1 = install the image's gitolite.rc at every start
+#                    (default); 0 = keep an edited /data/git/.gitolite.rc
+set -euo pipefail
+
+DATA=/data
+GIT_HOME=$DATA/git
+WWW_ROOT=$DATA/www
+KEY_DIR=$DATA/ssh
+SHARE=/usr/local/share/coo-dataserver
+ENV_FILE=/etc/coo-dataserver.env
+
+log() { echo "entrypoint: $*" >&2; }
+as_git() { runuser -u git -- env HOME="$GIT_HOME" "$@"; }
+bool() {
+    case "${1,,}" in
+        1|true|yes|on) echo true ;;
+        0|false|no|off|'') echo false ;;
+        *) log "invalid boolean '$1'"; exit 1 ;;
+    esac
+}
+
+int() {
+    [[ $2 =~ ^[0-9]+$ ]] || { log "$1 must be a number of seconds, got '$2'"; exit 1; }
+    echo "$2"
+}
+
+# --- uid/gid remap --------------------------------------------------------
+if [ -n "${GIT_GID:-}" ] && [ "$(id -g git)" != "$GIT_GID" ]; then
+    groupmod -o -g "$GIT_GID" git
+fi
+if [ -n "${GIT_UID:-}" ] && [ "$(id -u git)" != "$GIT_UID" ]; then
+    usermod -o -u "$GIT_UID" git
+fi
+
+# --- directories ----------------------------------------------------------
+mkdir -p "$GIT_HOME" "$WWW_ROOT" "$KEY_DIR"
+chmod 0755 "$DATA" "$WWW_ROOT"
+chmod 0750 "$GIT_HOME"
+for d in "$GIT_HOME" "$WWW_ROOT"; do
+    # Only walk the tree when ownership is actually wrong (first start or
+    # uid change); annex stores can be large.
+    if [ "$(stat -c %u:%g "$d")" != "$(id -u git):$(id -g git)" ]; then
+        log "fixing ownership of $d"
+        chown -R git:git "$d"
+    fi
+done
+# The web container mounts only /data/www. Checkouts hard-link annexed
+# content from the repositories; the file is readable through the link
+# even though the gitolite home itself is not world-readable.
+
+# --- ssh host keys --------------------------------------------------------
+for t in ed25519 rsa; do
+    f=$KEY_DIR/ssh_host_${t}_key
+    if [ ! -f "$f" ]; then
+        log "generating $t host key"
+        ssh-keygen -q -t "$t" -N '' -C "coo-dataserver" -f "$f"
+    fi
+done
+chmod 0600 "$KEY_DIR"/ssh_host_*_key
+mkdir -p /run/sshd
+
+# --- config for hooks (ssh sessions do not see the container env) ---------
+cat > "$ENV_FILE" <<EOF
+WWW_ROOT=$WWW_ROOT
+REPO_BASE=$GIT_HOME/repositories
+STATE_DIR=$GIT_HOME/.annex-checkout
+SHARE_DEFAULT=$(bool "${SHARE_DEFAULT:-true}")
+DROP_UNUSED_INTERVAL=$(int DROP_UNUSED_INTERVAL "${DROP_UNUSED_INTERVAL:-86400}")
+EOF
+chmod 0644 "$ENV_FILE"
+
+# --- gitolite -------------------------------------------------------------
+if [ ! -f "$GIT_HOME/.gitolite.rc" ] || [ "${GITOLITE_MANAGE_RC:-1}" = 1 ]; then
+    install -o git -g git -m 0644 "$SHARE/gitolite.rc" "$GIT_HOME/.gitolite.rc"
+fi
+# Repos created by gitolite get HEAD -> master, which is what clients push.
+as_git git config --global init.defaultBranch master
+as_git git config --global user.name "coo-dataserver"
+as_git git config --global user.email "git@localhost"
+
+if [ ! -d "$GIT_HOME/repositories/gitolite-admin.git" ]; then
+    name=${ADMIN_NAME:-admin}
+    # Same rule as ukm key names (see FlatKeys.pm).
+    if ! [[ $name =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+        log "ADMIN_NAME '$name' must be lowercase letters, digits, '.' or '-'"; exit 1
+    fi
+    key=${ADMIN_KEY:-}
+    if [ -z "$key" ] && [ -n "${ADMIN_KEY_FILE:-}" ]; then
+        key=$(cat "$ADMIN_KEY_FILE")
+    fi
+    if [ -z "$key" ]; then
+        log "first start: set ADMIN_KEY (or ADMIN_KEY_FILE) to the admin's ssh public key"
+        exit 1
+    fi
+    tmp=$(mktemp -d)
+    printf '%s\n' "$key" > "$tmp/$name.pub"
+    chmod 0755 "$tmp"; chmod 0644 "$tmp/$name.pub"
+    log "initialising gitolite with admin '$name'"
+    as_git gitolite setup -pk "$tmp/$name.pub"
+
+    # Replace gitolite's sample config (admin repo + 'testing') with ours,
+    # committed to the admin repo the way gitolite documents for
+    # server-side changes: clone, commit, 'gitolite push'.
+    log "installing initial gitolite.conf"
+    as_git git clone -q "$GIT_HOME/repositories/gitolite-admin.git" "$tmp/admin"
+    sed "s/@ADMIN@/$name/g" "$SHARE/gitolite.conf" > "$tmp/admin/conf/gitolite.conf"
+    as_git git -C "$tmp/admin" commit -q -am "Initial config for coo-dataserver"
+    as_git sh -c 'cd "$1" && gitolite push -q origin HEAD' _ "$tmp/admin"
+    rm -rf "$tmp" "$GIT_HOME/repositories/testing.git"
+else
+    # Re-installs hooks and authorized_keys, and runs the POST_COMPILE
+    # trigger that re-syncs every checkout.
+    as_git gitolite setup
+fi
+
+# --- optional periodic full re-sync ---------------------------------------
+interval=$(int RESYNC_INTERVAL "${RESYNC_INTERVAL:-600}")
+if [ "$interval" -gt 0 ]; then
+    log "checking all repos for missed changes every ${interval}s"
+    (
+        while sleep "$interval"; do
+            as_git /usr/local/bin/annex-checkout all \
+                >> "$GIT_HOME/.annex-checkout/log" 2>&1 || true
+        done
+    ) &
+fi
+
+log "starting sshd"
+exec /usr/sbin/sshd -D -e

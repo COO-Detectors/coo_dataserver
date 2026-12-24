@@ -1,0 +1,4 @@
+#!/bin/sh
+# gitolite common hook: a push updated refs -> refresh the HTTP checkout.
+cat >/dev/null
+exec /usr/local/bin/annex-checkout hook

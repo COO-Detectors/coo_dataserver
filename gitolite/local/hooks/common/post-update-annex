@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run by git-annex when it updates this repo's git-annex branch, e.g. after
+# content arrives via 'git annex copy --to'. Refresh the HTTP checkout.
+exec /usr/local/bin/annex-checkout hook

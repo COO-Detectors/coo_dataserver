@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coo-tdata"
+dynamic = ["version"]
+description = "Very small front end to git-annex for sharing detector test data"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []          # standard library only; needs git + git-annex on PATH
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Environment :: X11 Applications",
+]
+
+[project.scripts]
+tdata = "tdata.cli:main"
+
+[project.gui-scripts]
+tdata-gui = "tdata.gui:main"     # no console window on Windows
+
+[tool.setuptools.dynamic]
+version = { attr = "tdata.__version__" }

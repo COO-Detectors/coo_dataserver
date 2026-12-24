@@ -1,0 +1,299 @@
+"""Core operations: run git and git-annex in the right order.
+
+Shared by the command line (tdata.cli) and the window (tdata.gui).
+"""
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from urllib.parse import urlsplit
+
+# Files above this size go into the annex; smaller ones (configs, notes,
+# scripts) are stored in git and can be diffed. Written to .gitattributes
+# when a dataset is created, so every clone uses the same rule.
+LARGEFILES = "largerthan=64kb"
+DEFAULT_PREFIX = ""   # e.g. "data/" to keep datasets in one folder
+BRANCH = "master"
+
+
+class TdataError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# running commands
+# --------------------------------------------------------------------------
+
+def _print(line):
+    print(line, flush=True)
+
+
+class Runner:
+    """Runs git commands in a folder and streams their output to `out`."""
+
+    def __init__(self, out=_print, batch=False):
+        self.out = out
+        self.env = dict(os.environ)
+        self.env.setdefault("GIT_TERMINAL_PROMPT", "0" if batch else "1")
+        if batch and "GIT_SSH_COMMAND" not in self.env:
+            # No terminal for a passphrase prompt: fail fast instead of
+            # hanging. Use ssh-agent (or a key without passphrase).
+            self.env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+        self.flags = 0
+        if batch and os.name == "nt":
+            self.flags = subprocess.CREATE_NO_WINDOW
+
+    def run(self, args, cwd=None, check=True, capture=False, quiet=False):
+        if not quiet:
+            self.out("$ " + " ".join(shlex.quote(a) for a in args))
+        try:
+            proc = subprocess.Popen(
+                args, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", creationflags=self.flags)
+        except FileNotFoundError:
+            raise TdataError(f"'{args[0]}' is not installed or not on PATH")
+        lines = []
+        for line in proc.stdout:
+            line = line.rstrip("\r\n")
+            lines.append(line)
+            if not capture and line.strip():
+                self.out("  " + line)
+        rc = proc.wait()
+        if check and rc != 0:
+            if capture and not quiet:
+                for line in lines[-20:]:
+                    self.out("  " + line)
+            raise TdataError(f"command failed ({rc}): {' '.join(args[:3])} ...")
+        return "\n".join(lines) if capture else rc
+
+    def git(self, *args, cwd=None, **kw):
+        return self.run(["git", *args], cwd=cwd, **kw)
+
+    def annex(self, *args, cwd=None, **kw):
+        return self.run(["git", "annex", *args], cwd=cwd, **kw)
+
+    def config(self, key, cwd=None, scope=None):
+        args = ["config"] + ([scope] if scope else []) + ["--get", key]
+        try:
+            return self.git(*args, cwd=cwd, capture=True, quiet=True,
+                            check=True).strip()
+        except TdataError:
+            return ""
+
+
+# --------------------------------------------------------------------------
+# core operations (shared by CLI and GUI)
+# --------------------------------------------------------------------------
+
+class Tdata:
+    def __init__(self, runner=None):
+        self.r = runner or Runner()
+
+    # ---- settings ----
+
+    def server(self):
+        s = self.r.config("tdata.server", scope="--global")
+        if not s:
+            raise TdataError("no server configured: run "
+                             "'tdata config server ssh://git@HOST:PORT'")
+        return s.rstrip("/")
+
+    def set_server(self, url):
+        url = url.strip().rstrip("/")
+        if not (url.startswith("ssh://") or re.match(r"^[\w.-]+@[\w.-]+:?$", url)):
+            raise TdataError("server should look like ssh://git@host:2222")
+        self.r.git("config", "--global", "tdata.server", url)
+
+    def prefix(self):
+        return self.r.config("tdata.prefix", scope="--global") or DEFAULT_PREFIX
+
+    def repo_path(self, name):
+        name = name.strip().strip("/")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/+-]*$", name) or ".." in name:
+            raise TdataError(f"invalid dataset name '{name}' (use letters, "
+                             "digits, . _ - + /)")
+        if name == "gitolite-admin":
+            raise TdataError("that name is reserved")
+        p = self.prefix()
+        return name if not p or name.startswith(p) else p + name
+
+    def url(self, name):
+        s = self.server()
+        if s.startswith("ssh://"):
+            return f"{s}/{self.repo_path(name)}"
+        return f"{s.rstrip(':')}:{self.repo_path(name)}"
+
+    # ---- checks ----
+
+    def check_tools(self):
+        if not shutil.which("git"):
+            raise TdataError("git is not installed (https://git-scm.com)")
+        try:
+            v = self.r.annex("version", "--raw", capture=True, quiet=True)
+        except TdataError:
+            raise TdataError("git-annex is not installed "
+                             "(https://git-annex.branchable.com/install/)")
+        return v.strip()
+
+    def check_identity(self, cwd=None):
+        if not (self.r.config("user.name", cwd=cwd)
+                and self.r.config("user.email", cwd=cwd)):
+            raise TdataError(
+                "tell git who you are first:\n"
+                '  git config --global user.name "Your Name"\n'
+                '  git config --global user.email "you@example.org"')
+
+    def dataset_dir(self, folder):
+        folder = Path(folder or ".").resolve()
+        top = self.r.git("rev-parse", "--show-toplevel", cwd=folder,
+                         capture=True, quiet=True, check=False)
+        top = top.strip().splitlines()[-1] if top.strip() else ""
+        if not top or not Path(top).is_dir():
+            raise TdataError(f"{folder} is not a dataset checkout")
+        if not self.r.config("annex.uuid", cwd=top):
+            raise TdataError(f"{top} is a git repository but not a dataset "
+                             "(no git-annex)")
+        return Path(top)
+
+    # ---- helpers ----
+
+    def _commit_all(self, d, message):
+        self.r.annex("add", ".", cwd=d)          # large files -> annex
+        self.r.git("add", "-A", ".", cwd=d)      # small files, deletions
+        staged = self.r.git("diff", "--cached", "--quiet", cwd=d,
+                            check=False, quiet=True)
+        if staged == 0:
+            self.r.out("nothing new to commit")
+            return False
+        self.r.git("commit", "-q", "-m", message, cwd=d)
+        return True
+
+    def _adjust_if_needed(self, d):
+        # Windows and other filesystems without symlinks: git-annex keeps
+        # files unlocked on an adjusted branch; sync handles the rest.
+        if self.r.config("annex.crippledfilesystem", cwd=d) == "true":
+            head = self.r.git("symbolic-ref", "--short", "HEAD", cwd=d,
+                              capture=True, quiet=True, check=False)
+            if not head.startswith("adjusted/"):
+                self.r.annex("adjust", "--unlock", cwd=d)
+
+    def _send(self, d):
+        # Content first, then git: the server refreshes its web copy when
+        # the git push arrives, and by then the content is there.
+        self.r.git("config", "--unset", "remote.origin.annex-ignore",
+                   cwd=d, check=False, quiet=True)
+        self.r.annex("copy", "--to", "origin", ".", cwd=d)
+        self.r.annex("sync", "--no-content", "origin", cwd=d)
+
+    # ---- commands ----
+
+    def list(self):
+        u = urlsplit(self.server() if "://" in self.server()
+                     else "ssh://" + self.server().rstrip(":"))
+        args = ["ssh"]
+        if u.port:
+            args += ["-p", str(u.port)]
+        if self.r.env.get("GIT_SSH_COMMAND", "").endswith("BatchMode=yes"):
+            args += ["-o", "BatchMode=yes"]
+        args += [f"{u.username or 'git'}@{u.hostname}", "info"]
+        text = self.r.run(args, capture=True)
+        names = []
+        for line in text.splitlines():
+            m = re.match(r"^\s*(R?\s*W?)\s+(\S+)$", line)
+            if m and "R" in m.group(1) and m.group(2) != "gitolite-admin":
+                names.append((m.group(1).replace(" ", ""), m.group(2)))
+        for perm, name in names:
+            p = self.prefix()
+            shown = name[len(p):] if p and name.startswith(p) else name
+            self.r.out(f"  {'read/write' if 'W' in perm else 'read     '}  {shown}")
+        if not names:
+            self.r.out("  (no datasets you can read)")
+        return names
+
+    def create(self, name, folder=None, message=None):
+        self.check_tools()
+        url = self.url(name)
+        d = Path(folder or Path(name).name).resolve()
+        if (d / ".git").exists():
+            raise TdataError(f"{d} is already a git repository")
+        d.mkdir(parents=True, exist_ok=True)
+        self.check_identity()
+        self.r.out(f"creating dataset {name} from {d}")
+        self.r.git("init", "-q", cwd=d)
+        self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
+        self.r.annex("init", "-q", cwd=d)
+        ga = d / ".gitattributes"
+        if not ga.exists():
+            ga.write_text(f"* annex.largefiles={LARGEFILES}\n"
+                          f".gitattributes annex.largefiles=nothing\n")
+        if not self._commit_all(d, message or f"Create dataset {name}"):
+            raise TdataError("nothing to commit")
+        self.r.git("remote", "add", "origin", url, cwd=d)
+        # A plain git push creates the repository on the server; git-annex
+        # can only talk to it once it exists.
+        self.r.git("push", "-q", "-u", "origin", BRANCH, "git-annex", cwd=d)
+        self._send(d)
+        self._adjust_if_needed(d)
+        self.r.out(f"done: dataset {name} is on the server")
+        return d
+
+    def checkout(self, name, folder=None, data=True):
+        self.check_tools()
+        url = self.url(name)
+        d = Path(folder or Path(name).name).resolve()
+        if d.exists() and any(d.iterdir()):
+            raise TdataError(f"{d} exists and is not empty")
+        self.r.git("clone", url, str(d))
+        self.r.annex("init", "-q", cwd=d)
+        # What 'pull' downloads from now on: everything, or only files
+        # whose content is already here.
+        self.r.annex("wanted", ".", "anything" if data else "present", cwd=d)
+        if data:
+            self.r.annex("get", "--from", "origin", ".", cwd=d)
+        self.r.out(f"done: {name} is in {d}")
+        return d
+
+    def pull(self, folder=None):
+        d = self.dataset_dir(folder)
+        self.r.annex("sync", "--no-push", "--no-content", "origin", cwd=d)
+        self.r.annex("get", "--auto", "--from", "origin", ".", cwd=d)
+        self.r.out("done: up to date with the server")
+
+    def update(self, folder=None, message=None):
+        d = self.dataset_dir(folder)
+        self.check_identity(cwd=d)
+        self._commit_all(d, message or "Update data")
+        self._send(d)
+        self.r.out("done: your changes are on the server")
+
+    def get(self, paths, folder=None):
+        d = self.dataset_dir(folder)
+        self.r.annex("get", "--from", "origin", *paths, cwd=d)
+
+    def drop(self, paths, folder=None):
+        d = self.dataset_dir(folder)
+        # git-annex refuses unless the server holds a copy.
+        self.r.annex("drop", *paths, cwd=d)
+
+    def status(self, folder=None):
+        d = self.dataset_dir(folder)
+        origin = self.r.config("remote.origin.url", cwd=d)
+        self.r.out(f"dataset folder: {d}")
+        self.r.out(f"server:         {origin}")
+        changes = self.r.git("status", "--short", cwd=d, capture=True,
+                             quiet=True)
+        missing = self.r.annex("find", "--not", "--in=here", cwd=d,
+                               capture=True, quiet=True, check=False)
+        n_missing = len([x for x in missing.splitlines() if x.strip()])
+        if changes.strip():
+            self.r.out("changed files (send them with 'update'):")
+            for line in changes.splitlines():
+                self.r.out("  " + line)
+        else:
+            self.r.out("no local changes")
+        self.r.out(f"files not downloaded here: {n_missing}"
+                   + (" (use 'get' or 'pull')" if n_missing else ""))

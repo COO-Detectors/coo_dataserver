@@ -1,0 +1,51 @@
+# gitolite.rc installed by the coo-dataserver image at every start
+# (set GITOLITE_MANAGE_RC=0 to keep local edits). Perl syntax.
+%RC = (
+    # Files must be world-readable so the web container can serve the
+    # hard-linked content in /data/www.
+    UMASK                       =>  0022,
+
+    # Lets gitolite.conf set 'config httpshare.enabled = false' and
+    # 'config httpshare.branch = <name>' per repo.
+    GIT_CONFIG_KEYS             =>  'httpshare\..*',
+
+    LOG_EXTRA                   =>  1,
+
+    ROLES => {
+        READERS                 =>  1,
+        WRITERS                 =>  1,
+    },
+
+    # Our hooks (hooks/common/*) and triggers live in the image, so an image
+    # upgrade updates them; 'gitolite setup' at start re-links the hooks.
+    LOCAL_CODE                  =>  '/usr/local/share/coo-dataserver/local',
+
+    # Key names for ukm/sskm must stay flat (keydir/USER[@LABEL].pub);
+    # see local/lib/Gitolite/Triggers/FlatKeys.pm.
+    INPUT => [
+        'FlatKeys::input',
+    ],
+
+    # After every gitolite-admin push (and at container start): bring every
+    # checkout in line with the config (new repos, disabled repos, deletions).
+    POST_COMPILE => [
+        'annex-checkout-all',
+    ],
+
+    ENABLE => [
+        'help',
+        'desc',
+        'info',
+        'perms',
+        'writable',
+        'D',
+        'ssh-authkeys',
+        'git-config',
+        'git-annex-shell ua',
+        'ukm',      # admins: add/list/delete anyone's keys over ssh
+        'sskm',     # users: add/replace their own extra keys over ssh
+    ],
+);
+
+1;
+# vim: set syn=perl:
