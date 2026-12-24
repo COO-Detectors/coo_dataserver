@@ -26,8 +26,11 @@
 
     # Key names for ukm/sskm must stay flat (keydir/USER[@LABEL].pub);
     # see local/lib/Gitolite/Triggers/FlatKeys.pm.
+    # HttpOnly: clear message when someone tries to clone/push a plain
+    # (HTTP-only) folder; see local/lib/Gitolite/Triggers/HttpOnly.pm.
     INPUT => [
         'FlatKeys::input',
+        'HttpOnly::input',
     ],
 
     # After every gitolite-admin push (and at container start): bring every
@@ -49,6 +52,7 @@
         'ukm',      # admins: add/list/delete anyone's keys over ssh
         'sskm',     # users: add/replace their own extra keys over ssh
         'htpasswd', # users: set their own web password over ssh
+        'web-only', # list HTTP-only folders (used by 'tdata list')
     ],
 );
 

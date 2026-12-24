@@ -60,7 +60,8 @@ build arg, default 45). It uses Fedora's `gitolite3`, `git-annex`,
 |---|---|---|
 | `ADMIN_KEY` / `ADMIN_KEY_FILE` | | admin public key, used on first start |
 | `ADMIN_NAME` | `admin` | gitolite name for that key |
-| `DOMAIN` | `localhost` | public DNS name; Caddy gets a Let's Encrypt certificate for it (`localhost` = Caddy's local test CA) |
+| `DOMAIN` | `localhost` | public DNS name; Caddy gets a Let's Encrypt certificate for it (`localhost` = Caddy's local test CA). Also used in the HTTP-only message |
+| `WEB_URL` | `https://DOMAIN` | public web address shown in the HTTP-only message, if it differs |
 | `SHARE_DEFAULT` | `true` | publish repos on the web side unless the repo's config says otherwise |
 | `RESYNC_INTERVAL` | `600` | seconds between checks for changes the hooks missed; 0 = off |
 | `DROP_UNUSED_INTERVAL` | `86400` | seconds between removals of old content from each web copy; 0 = never |
@@ -166,6 +167,27 @@ network drive", macOS Finder "Connect to Server", Linux file managers
   (`FileSizeLimitInBytes`), which may block large detector files. rclone,
   Cyberduck or WinSCP don't have that limit.
 
+### HTTP-only folders (plain data, not datasets)
+
+Any folder in `data/www` without a `.git` inside is served like a dataset
+(same HTTPS address, same logins), but it isn't a git-annex dataset. Copy
+data in on the server, for example
+`rsync -a run-photos/ server:/path/to/data/www/run-photos/`. The checkout
+worker never touches folders without `.git`.
+
+- **Clone or push attempts get a clear message.** A gitolite trigger
+  ([HttpOnly.pm](gitolite/local/lib/Gitolite/Triggers/HttpOnly.pm)) stops
+  `git clone`, `git push`, `tdata checkout` and git-annex on such a name with
+  `'NAME' is served over HTTPS only ... https://DOMAIN/NAME/`. It also keeps
+  anyone from creating a dataset with the same name.
+- **`tdata list`** shows them as "web only", with their address. It gets
+  them from the `web-only` gitolite command (`ssh git@HOST web-only`).
+- The address in the message is `https://DOMAIN`. Set `WEB_URL` on the
+  gitolite service if the public address differs (e.g. a non-standard port).
+- A top-level folder that only groups datasets (e.g. `group/` holding
+  `group/run1`) isn't listed as web-only. Cloning the bare `group` name
+  still gets the HTTPS-only message.
+
 ### How the checkout stays current
 
 - `post-receive`, which runs on every push, and `post-update-annex`, which
@@ -267,6 +289,10 @@ using git-annex 10.20261208 on the client:
   which the browser listing and downloads work. `.git*` paths return 404
   and are hidden from WebDAV listings, writes are refused, HSTS is sent,
   and a newly pushed file is visible within 2 s.
+- HTTP-only folders: `git clone`, `tdata checkout` and `git push` on a
+  plain folder get the HTTPS-only message, and no repo is created.
+  `tdata list` shows the folder as "web only", it downloads over HTTPS,
+  and the worker leaves it alone. The zip URL returns the plain listing.
 - A plain `git annex copy --to origin`, with no push, updates the web copy
   within seconds (the `post-update-annex` hook fires). The 30 s periodic
   check skips unchanged repos.

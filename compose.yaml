@@ -9,6 +9,7 @@ services:
     environment:
       ADMIN_NAME: ${ADMIN_NAME:-admin}
       ADMIN_KEY: ${ADMIN_KEY:-}          # only needed on first start
+      DOMAIN: ${DOMAIN:-localhost}       # for the "HTTP only" message
       SHARE_DEFAULT: "true"
       RESYNC_INTERVAL: "600"        # catch uploads no hook saw; 0 = off
       DROP_UNUSED_INTERVAL: "86400" # tidy old content from web copies

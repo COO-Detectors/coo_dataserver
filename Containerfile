@@ -41,8 +41,7 @@ COPY server/annex-checkout /usr/local/bin/annex-checkout
 COPY server/sshd_config /etc/ssh/sshd_config
 COPY server/entrypoint.sh /usr/local/sbin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/sbin/entrypoint.sh \
-        /usr/local/share/coo-dataserver/local/commands/ukm \
-        /usr/local/share/coo-dataserver/local/commands/htpasswd \
+        /usr/local/share/coo-dataserver/local/commands/* \
         /usr/local/share/coo-dataserver/local/hooks/common/* \
         /usr/local/share/coo-dataserver/local/triggers/*
 

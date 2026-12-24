@@ -242,6 +242,14 @@ class Tdata:
             self.r.out(f"  {'read/write' if 'W' in perm else 'read     '}  {shown}")
         if not names:
             self.r.out("  (no datasets you can read)")
+        # Plain folders served over HTTPS only (not datasets). Older servers
+        # don't have the command; then there's simply nothing to show.
+        web = self.r.run(self._ssh("web-only"), capture=True, quiet=True,
+                         check=False)
+        for line in web.splitlines():
+            if "\t" in line:
+                name, url = line.split("\t", 1)
+                self.r.out(f"  {'web only':<10}  {name}   ({url})")
         return names
 
     def create(self, name, folder=None, message=None):

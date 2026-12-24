@@ -1,0 +1,16 @@
+#!/bin/sh
+# gitolite command: list the HTTP-only folders (plain data, not git-annex
+# datasets) in the web root, with their addresses.
+#   ssh git@HOST web-only
+# Output: one "NAME<TAB>URL" line per folder.
+. "${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}"
+[ "${1:-}" = -h ] && { sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0; }
+cd "$WWW_ROOT" || exit 1
+for d in */; do
+    d=${d%/}
+    [ -d "$d" ] || continue
+    # Datasets have .git; folders that only group datasets have .git below.
+    [ -e "$d/.git" ] && continue
+    ls -d "$d"/*/.git >/dev/null 2>&1 && continue
+    printf '%s\t%s/%s/\n' "$d" "$WEB_URL" "$d"
+done

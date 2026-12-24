@@ -13,6 +13,8 @@
 #   RESYNC_INTERVAL  seconds between checks of all repos for changes the
 #                    hooks missed, e.g. 'git annex copy --to' without a push;
 #                    0 = off (default: 600). Unchanged repos cost very little.
+#   DOMAIN / WEB_URL public web address (WEB_URL defaults to https://DOMAIN);
+#                    used in the "HTTP only" message for plain folders
 #   GITOLITE_MANAGE_RC  1 = install the image's gitolite.rc at every start
 #                    (default); 0 = keep an edited /data/git/.gitolite.rc
 set -euo pipefail
@@ -80,12 +82,17 @@ chmod 0600 "$KEY_DIR"/ssh_host_*_key
 mkdir -p /run/sshd
 
 # --- config for hooks (ssh sessions do not see the container env) ---------
+# Public address of the web side, shown to people who try to clone an
+# HTTP-only folder.
+web_url=${WEB_URL:-https://${DOMAIN:-localhost}}
+web_url=${web_url%/}
 cat > "$ENV_FILE" <<EOF
 WWW_ROOT=$WWW_ROOT
 REPO_BASE=$GIT_HOME/repositories
 STATE_DIR=$GIT_HOME/.annex-checkout
 SHARE_DEFAULT=$(bool "${SHARE_DEFAULT:-true}")
 DROP_UNUSED_INTERVAL=$(int DROP_UNUSED_INTERVAL "${DROP_UNUSED_INTERVAL:-86400}")
+WEB_URL=$web_url
 EOF
 chmod 0644 "$ENV_FILE"
 
