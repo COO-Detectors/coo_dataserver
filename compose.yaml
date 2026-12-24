@@ -1,4 +1,4 @@
-# podman compose up -d   (or: docker compose up -d)
+# podman compose up -d --build   (or: docker compose up -d --build)
 # Create ./data first:  mkdir -p data/www
 services:
   gitolite:
@@ -15,20 +15,47 @@ services:
       # GIT_UID: "1000"
       # GIT_GID: "1000"
     volumes:
-      # One mount for repos, checkouts and host keys, so checkouts can
-      # hard-link annexed content rather than copy it.
+      # One mount for repos, web copies, host keys and web passwords, so the
+      # web copies can share annexed content (reflink/hard link).
       - ./data:/data:z
     ports:
       - "${SSH_PORT:-2222}:22"
     restart: unless-stopped
 
-  web:
-    image: docker.io/library/nginx:stable-alpine
+  # Read-only WebDAV + browser listing of data/www. Not published: only
+  # reachable through Caddy. Logins come from data/auth/htpasswd, which
+  # users fill with 'ssh git@HOST htpasswd' (or 'tdata web-password').
+  webdav:
+    image: docker.io/rclone/rclone:1.76.1   # pinned; tested version
+    command:
+      - serve
+      - webdav
+      - /srv/www
+      - --addr=:8080
+      - --read-only
+      - --htpasswd=/auth/htpasswd
+      - --copy-links             # annexed files are links into .git/annex
+      - --exclude=.git*          # never serve .git, .gitattributes, ...
+      - --exclude=.git*/**
+      - --dir-cache-time=15s     # show new files quickly
+      - --disable-zip            # no whole-folder zip downloads
     volumes:
       - ./data/www:/srv/www:ro,z
-      - ./server/nginx.conf:/etc/nginx/conf.d/default.conf:ro,z
-    ports:
-      - "${HTTP_PORT:-8080}:80"
+      - ./data/auth:/auth:ro,z
     depends_on:
       - gitolite
+    restart: unless-stopped
+
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./server/Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - ./data/caddy:/data:z               # certificates; keep it
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    depends_on:
+      - webdav
     restart: unless-stopped

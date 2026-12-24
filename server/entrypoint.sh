@@ -59,9 +59,14 @@ for d in "$GIT_HOME" "$WWW_ROOT"; do
         chown -R git:git "$d"
     fi
 done
-# The web container mounts only /data/www. Checkouts hard-link annexed
+# The web container mounts only /data/www. Checkouts share (reflink/hard-link) annexed
 # content from the repositories; the file is readable through the link
 # even though the gitolite home itself is not world-readable.
+
+# --- web password file (gitolite writes it, rclone reads it) -------------
+mkdir -p "$DATA/auth"
+[ -f "$DATA/auth/htpasswd" ] || install -o git -g git -m 0640 /dev/null "$DATA/auth/htpasswd"
+chown git:git "$DATA/auth"; chmod 0750 "$DATA/auth"
 
 # --- ssh host keys --------------------------------------------------------
 for t in ed25519 rsa; do
@@ -93,12 +98,13 @@ as_git git config --global init.defaultBranch master
 as_git git config --global user.name "coo-dataserver"
 as_git git config --global user.email "git@localhost"
 
+name=${ADMIN_NAME:-admin}
+# Same rule as ukm key names (see FlatKeys.pm).
+if ! [[ $name =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+    log "ADMIN_NAME '$name' must be lowercase letters, digits, '.' or '-'"; exit 1
+fi
+
 if [ ! -d "$GIT_HOME/repositories/gitolite-admin.git" ]; then
-    name=${ADMIN_NAME:-admin}
-    # Same rule as ukm key names (see FlatKeys.pm).
-    if ! [[ $name =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
-        log "ADMIN_NAME '$name' must be lowercase letters, digits, '.' or '-'"; exit 1
-    fi
     key=${ADMIN_KEY:-}
     if [ -z "$key" ] && [ -n "${ADMIN_KEY_FILE:-}" ]; then
         key=$(cat "$ADMIN_KEY_FILE")
@@ -109,23 +115,31 @@ if [ ! -d "$GIT_HOME/repositories/gitolite-admin.git" ]; then
     fi
     tmp=$(mktemp -d)
     printf '%s\n' "$key" > "$tmp/$name.pub"
-    chmod 0755 "$tmp"; chmod 0644 "$tmp/$name.pub"
+    chown -R git:git "$tmp"
     log "initialising gitolite with admin '$name'"
     as_git gitolite setup -pk "$tmp/$name.pub"
-
-    # Replace gitolite's sample config (admin repo + 'testing') with ours,
-    # committed to the admin repo the way gitolite documents for
-    # server-side changes: clone, commit, 'gitolite push'.
-    log "installing initial gitolite.conf"
-    as_git git clone -q "$GIT_HOME/repositories/gitolite-admin.git" "$tmp/admin"
-    sed "s/@ADMIN@/$name/g" "$SHARE/gitolite.conf" > "$tmp/admin/conf/gitolite.conf"
-    as_git git -C "$tmp/admin" commit -q -am "Initial config for coo-dataserver"
-    as_git sh -c 'cd "$1" && gitolite push -q origin HEAD' _ "$tmp/admin"
-    rm -rf "$tmp" "$GIT_HOME/repositories/testing.git"
+    rm -rf "$tmp"
 else
     # Re-installs hooks and authorized_keys, and runs the POST_COMPILE
     # trigger that re-syncs every checkout.
     as_git gitolite setup
+fi
+
+# Replace gitolite's sample config (admin repo + 'testing') with ours, once.
+# Committed to the admin repo the way gitolite documents for server-side
+# changes: clone, commit, 'gitolite push'. The marker makes an interrupted
+# first start finish this on the next start.
+marker=$GIT_HOME/.coo-dataserver-conf-installed
+if [ ! -e "$marker" ]; then
+    log "installing initial gitolite.conf"
+    tmp=$(as_git mktemp -d)
+    as_git git clone -q "$GIT_HOME/repositories/gitolite-admin.git" "$tmp/admin"
+    sed "s/@ADMIN@/$name/g" "$SHARE/gitolite.conf" |
+        as_git tee "$tmp/admin/conf/gitolite.conf" >/dev/null
+    as_git git -C "$tmp/admin" commit -q -am "Initial config for coo-dataserver"
+    as_git sh -c 'cd "$1" && gitolite push -q origin HEAD' _ "$tmp/admin"
+    rm -rf "$tmp" "$GIT_HOME/repositories/testing.git"
+    as_git touch "$marker"
 fi
 
 # --- optional periodic full re-sync ---------------------------------------

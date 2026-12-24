@@ -13,7 +13,8 @@ from .core import Runner, Tdata, TdataError
 def gui():
     try:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, scrolledtext, ttk
+        from tkinter import (filedialog, messagebox, scrolledtext,
+                             simpledialog, ttk)
     except ImportError:
         raise TdataError("this Python has no Tkinter; install it "
                          "(e.g. python3-tk) or use the command line")
@@ -90,6 +91,18 @@ def gui():
         ("Status", lambda: td.status(folder.get())),
     ]
 
+    def web_password():
+        p1 = simpledialog.askstring("Web password", "New web password:",
+                                    show="*", parent=root)
+        if not p1:
+            return
+        p2 = simpledialog.askstring("Web password", "Repeat it:",
+                                    show="*", parent=root)
+        if p1 != p2:
+            messagebox.showerror("Web password", "Passwords do not match")
+            return
+        start("Web password", lambda: td.web_password(p1))
+
     def start(title, fn):
         for b in buttons:
             b.state(["disabled"])
@@ -111,6 +124,9 @@ def gui():
                        command=lambda t=title, f=fn: start(t, f))
         b.grid(row=0, column=i, padx=2)
         buttons.append(b)
+    b = ttk.Button(bar, text="Web password...", command=web_password)
+    b.grid(row=0, column=len(actions), padx=(16, 2))
+    buttons.append(b)
 
     def append(text):
         log.config(state="normal")

@@ -7,7 +7,7 @@ FROM registry.fedoraproject.org/fedora-minimal:${FEDORA_VERSION}
 RUN pm=$(command -v dnf5 || command -v dnf || command -v microdnf) \
  && "$pm" -y install --setopt=install_weak_deps=0 \
         git-core git-annex gitolite3 openssh-server rsync tini \
-        util-linux shadow-utils findutils \
+        util-linux shadow-utils findutils hostname httpd-tools \
  && "$pm" clean all \
  && rm -f /etc/ssh/ssh_host_*
 
@@ -25,18 +25,33 @@ COPY gitolite/ /usr/local/share/coo-dataserver/
 ARG GITOLITE_VERSION=v3.6.15
 ADD https://raw.githubusercontent.com/sitaramc/gitolite/${GITOLITE_VERSION}/contrib/commands/ukm \
     /usr/local/share/coo-dataserver/local/commands/ukm
+# htpasswd: gitolite's own command (users set their web password over ssh),
+# copied from the same release with one change: bcrypt (-B) instead of MD5
+# (-m). Our copy in LOCAL_CODE takes precedence over Fedora's built-in. The
+# build fails if upstream's line ever changes, so the patch can't silently
+# not apply.
+ADD https://raw.githubusercontent.com/sitaramc/gitolite/${GITOLITE_VERSION}/src/commands/htpasswd \
+    /usr/local/share/coo-dataserver/local/commands/htpasswd
+RUN f=/usr/local/share/coo-dataserver/local/commands/htpasswd \
+ && grep -Eq "[\"']-mb[\"']" "$f" \
+ && sed -Ei "s/([\"'])-mb([\"'])/\1-Bb\2/" "$f" \
+ && grep -Eq "[\"']-Bb[\"']" "$f" \
+ && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/htpasswd, -mb changed to -Bb (bcrypt)' "$f"
 COPY server/annex-checkout /usr/local/bin/annex-checkout
 COPY server/sshd_config /etc/ssh/sshd_config
 COPY server/entrypoint.sh /usr/local/sbin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/sbin/entrypoint.sh \
         /usr/local/share/coo-dataserver/local/commands/ukm \
+        /usr/local/share/coo-dataserver/local/commands/htpasswd \
         /usr/local/share/coo-dataserver/local/hooks/common/* \
         /usr/local/share/coo-dataserver/local/triggers/*
 
 # /data/git   gitolite home (repositories, keys, logs)
 # /data/www   one working-tree checkout per repo, served over HTTP
 # /data/ssh   persistent sshd host keys
-# They share one volume so checkouts can hard-link annexed content
+# /data/auth  htpasswd file for web access (read by the rclone container)
+# They share one volume so checkouts can share annexed content (reflink or
+# hard link)
 # instead of copying it.
 VOLUME ["/data"]
 EXPOSE 22

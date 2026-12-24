@@ -6,38 +6,49 @@ simple client for people who don't know git-annex.
 - **gitolite** handles ssh access and permissions.
 - **git-annex** stores the large files.
 - A **hook** keeps a plain checkout of every repo, with all content present,
-  under `data/www/<repo>`. **nginx** serves that folder read-only over HTTP.
+  under `data/www/<repo>`. **rclone** serves that folder read-only over
+  WebDAV and as browser pages, behind **Caddy** for HTTPS. Every web
+  request needs a login.
 - **`client/`** is the `coo-tdata` Python package (standard library only):
   the `tdata` command and a Tkinter window (`tdata-gui`) for create /
   checkout / pull / update.
 
 ```
-client ──ssh──▶ gitolite container ── post-receive ──▶ data/www/<repo> ◀── nginx (HTTP)
-                 data/git/repositories/<repo>.git         (hard links to annexed content)
+client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀── rclone (WebDAV/HTTP) ◀── Caddy (HTTPS) ◀── browsers, drives
+                 data/git/repositories/<repo>.git   (content shared via reflink/hard link)
 ```
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `Containerfile`, `compose.yaml` | server image (fedora-minimal) and the two services |
-| `server/` | entrypoint, sshd config, checkout worker (`annex-checkout`), nginx config |
+| `Containerfile`, `compose.yaml` | server image (fedora-minimal) and the three services |
+| `server/` | entrypoint, sshd config, checkout worker (`annex-checkout`), Caddyfile |
 | `gitolite/` | our gitolite additions: rc, initial conf, hooks, triggers, FlatKeys trigger |
 | `client/` | `coo-tdata` Python package |
 
 ## Server
 
 ```bash
-mkdir -p data/www
+mkdir -p data/www data/auth data/caddy
 export ADMIN_KEY="$(cat ~/.ssh/id_ed25519.pub)"   # first start only
+export DOMAIN=data.example.org                    # public DNS name for HTTPS
 podman compose up -d --build                      # or: docker compose up -d --build
 ```
 
-- ssh: port 2222 (`SSH_PORT`), HTTP: port 8080 (`HTTP_PORT`)
+- ssh: port 2222 (`SSH_PORT`). Web: ports 80 and 443 (`HTTP_PORT`,
+  `HTTPS_PORT`), served by Caddy. rclone itself is not published.
+- Rootless podman can't bind ports below 1024 by default. Either allow it
+  (`sysctl net.ipv4.ip_unprivileged_port_start=80`) or publish high ports
+  and forward 80/443 to them.
 - Everything persistent is under `./data`: `git/` is the gitolite home,
-  `www/` holds the served checkouts, `ssh/` holds the host keys.
-  Repos and checkouts share one mount so content is hard-linked, not copied.
-- Back up `data/git`. You can always rebuild `data/www`.
+  `www/` holds the served checkouts, `ssh/` holds the host keys, `auth/`
+  holds the web passwords, `caddy/` holds the TLS certificates.
+  Repos and checkouts share one mount so the web copy can share disk
+  blocks with the repo (reflink on btrfs/XFS, or hard link) instead of
+  taking the space twice.
+- Back up `data/git` and `data/auth`. You can always rebuild `data/www`,
+  and Caddy can re-issue its certificates.
 
 The image is based on `fedora-minimal` (release set by the `FEDORA_VERSION`
 build arg, default 45). It uses Fedora's `gitolite3`, `git-annex`,
@@ -49,7 +60,8 @@ build arg, default 45). It uses Fedora's `gitolite3`, `git-annex`,
 |---|---|---|
 | `ADMIN_KEY` / `ADMIN_KEY_FILE` | | admin public key, used on first start |
 | `ADMIN_NAME` | `admin` | gitolite name for that key |
-| `SHARE_DEFAULT` | `true` | publish repos over HTTP unless the repo's config says otherwise |
+| `DOMAIN` | `localhost` | public DNS name; Caddy gets a Let's Encrypt certificate for it (`localhost` = Caddy's local test CA) |
+| `SHARE_DEFAULT` | `true` | publish repos on the web side unless the repo's config says otherwise |
 | `RESYNC_INTERVAL` | `600` | seconds between checks for changes the hooks missed; 0 = off |
 | `DROP_UNUSED_INTERVAL` | `86400` | seconds between removals of old content from each web copy; 0 = never |
 | `GIT_UID` / `GIT_GID` | 1000 | match ownership of `./data` on the host |
@@ -70,9 +82,9 @@ Per-repo overrides need a line in that config, for example
 `config httpshare.enabled = false` (never publish over HTTP) or
 `config httpshare.branch = main` (publish that branch instead of HEAD).
 
-**Everything published under `data/www` is public over HTTP, with no login.**
-Add authentication in `server/nginx.conf`, or set
-`httpshare.enabled = false` on a repo, if that's not what you want.
+Every web request needs a login (see "Web access" below), and every user
+with a web password can read every published dataset, as over ssh. Set
+`httpshare.enabled = false` on a repo to keep it off the web side entirely.
 
 ### Managing users and keys
 
@@ -122,6 +134,38 @@ As gitolite's docs warn: never force-push `gitolite-admin`, since ukm and
 sskm commit to it too. If two key changes run at the same moment, one may
 fail; run it again.
 
+### Web access (HTTPS, WebDAV, browser)
+
+`https://DOMAIN/` shows a browsable listing of every published dataset,
+and the same address works as a read-only WebDAV drive: Windows "Map
+network drive", macOS Finder "Connect to Server", Linux file managers
+(`davs://DOMAIN/`), or `rclone`.
+
+- **Caddy** handles HTTPS. It gets and renews a Let's Encrypt certificate
+  for `DOMAIN` automatically. This needs the name to point at the server
+  and ports 80 and 443 to be reachable from the internet. It also sends
+  an HSTS header.
+- **rclone** serves `data/www` read-only (`--read-only`, and the folder is
+  mounted read-only). It follows the annex links (`--copy-links`) and hides
+  `.git*` paths. New files show up within seconds.
+- **Logins:** your web login is your gitolite user name. Each user sets
+  their own password over ssh: `tdata web-password` (or the GUI's "Web
+  password..." button) prompts without echo. The plain form,
+  `ssh -p 2222 git@HOST htpasswd`, shows the password as you type.
+  Passwords are stored with bcrypt in `data/auth/htpasswd`, which rclone
+  re-reads whenever it changes. Users without a password have no web access.
+- The `htpasswd` command is gitolite's own, copied at build time from the
+  same release as ukm, with MD5 (`-m`) changed to bcrypt (`-B`). The build
+  fails if upstream's line changes. It uses `htpasswd`'s default bcrypt cost
+  (5). That's cheap to check on every WebDAV request, but less resistant to
+  cracking if the file leaked.
+- Whole-folder zip downloads are turned off (`--disable-zip`), since
+  datasets can be very large. rclone is pinned to 1.76.1, the tested
+  version; update the tag in `compose.yaml` deliberately.
+- Windows Explorer's built-in WebDAV client has a registry file-size limit
+  (`FileSizeLimitInBytes`), which may block large detector files. rclone,
+  Cyberduck or WinSCP don't have that limit.
+
 ### How the checkout stays current
 
 - `post-receive`, which runs on every push, and `post-update-annex`, which
@@ -134,8 +178,10 @@ fail; run it again.
   its git-annex log differ from the last refresh, so an idle repo costs one
   quick comparison.
 - The refresh fetches into `data/www/<repo>`, checks out the branch, then
-  runs `git annex get --from origin`. It hard-links the content because it's
-  on the same filesystem. That checkout is `annex.private`, so it never shows
+  runs `git annex get --from origin`. Because it's on the same filesystem,
+  git-annex shares the content instead of duplicating it: current
+  git-annex uses `cp --reflink=always` (btrfs, XFS); on filesystems
+  without reflinks expect a full copy. That checkout is `annex.private`, so it never shows
   up in the dataset's location tracking.
 - **Once a day** per repo (`DROP_UNUSED_INTERVAL`), the refresh also removes
   old file versions from the web copy. The bare repo keeps every version;
@@ -173,6 +219,7 @@ cd run42-cosmics
 tdata pull                                  # latest from the server
 tdata update -m "Add calibration files"     # send local changes
 tdata status
+tdata web-password                          # set your password for the web side
 tdata drop big/*.root                       # free space; the server keeps a copy
 ```
 
@@ -183,6 +230,9 @@ tdata drop big/*.root                       # free space; the server keeps a cop
   `.gitattributes` when the dataset is created.
 - Annexed files are read-only links. That protects the test data. To edit
   one, run `git annex unlock FILE` first.
+- To use a particular key or ssh option, set `GIT_SSH_COMMAND`. `tdata`
+  makes git-annex use it too (`GIT_ANNEX_USE_GIT_SSH=1`); git-annex
+  ignores it otherwise.
 - The GUI runs ssh in batch mode, so it can't prompt for a passphrase. Load
   your key into ssh-agent first.
 
@@ -197,20 +247,30 @@ tdata drop big/*.root                       # free space; the server keeps a cop
   `create`, and `clone`/`init` do it automatically on checkout.
   **This path has not been tested yet.**
 
-## Status / not yet tested
+## Status
 
-- The checkout worker was tested with plain git repos: create, update,
-  delete, disabled repo, orphan cleanup, and skipping unchanged repos in
-  the periodic check.
-- The container images, gitolite integration, and every git-annex step
-  (server and client) have **not** been run yet. The machine this was written
-  on had neither podman nor git-annex. Do a first full test with a real
-  `compose up` and one create → checkout → update → pull cycle.
-- ukm is downloaded from gitolite's GitHub release tag at build time
-  (`GITOLITE_VERSION`, default v3.6.15 to match Fedora's gitolite3).
-  It hasn't been run yet, and neither have the key-name trigger inside
-  gitolite and the `VREF/NAME` rule. The trigger's checks were tested on
-  their own against sample commands.
-- Untested assumptions: `post-update-annex` firing on the bare repo for
-  `git annex copy --to` without a later push (the periodic check covers it
-  either way), and Windows behaviour.
+Tested end to end on Fedora 45 images with rootless podman (SELinux on),
+using git-annex 10.20261208 on the client:
+
+- Server start-up: first start, then restarts on the same data.
+- `ukm` adds users. The FlatKeys trigger rejects `team/carol`,
+  `carol@lap.top` and `Carol_X`. Non-admins can't run ukm, and can't read
+  `gitolite-admin`.
+- `sskm add` / `confirm-add` work, store `alice@laptop.pub` flat, and
+  `@my_laptop` is rejected.
+- A direct admin push with `keydir/sub/x.pub` is refused by `VREF/NAME`,
+  and a flat key is accepted.
+- `tdata` create → list → checkout → update → pull between two users.
+  Non-writers are refused until the owner runs `perms NAME + WRITERS user`.
+- Web side (Caddy with its local CA, rclone 1.76.1): no login or a wrong
+  password gets 401. `tdata web-password` stores a bcrypt entry, after
+  which the browser listing and downloads work. `.git*` paths return 404
+  and are hidden from WebDAV listings, writes are refused, HSTS is sent,
+  and a newly pushed file is visible within 2 s.
+- A plain `git annex copy --to origin`, with no push, updates the web copy
+  within seconds (the `post-update-annex` hook fires). The 30 s periodic
+  check skips unchanged repos.
+
+Not tested: Windows and macOS clients (including their WebDAV drives),
+real Let's Encrypt certificates, `docker compose` (the test used plain
+podman commands), and filesystems without reflink support.

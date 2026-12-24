@@ -2,7 +2,7 @@
 # (set GITOLITE_MANAGE_RC=0 to keep local edits). Perl syntax.
 %RC = (
     # Files must be world-readable so the web container can serve the
-    # hard-linked content in /data/www.
+    # shared content in /data/www.
     UMASK                       =>  0022,
 
     # Lets gitolite.conf set 'config httpshare.enabled = false' and
@@ -10,6 +10,10 @@
     GIT_CONFIG_KEYS             =>  'httpshare\..*',
 
     LOG_EXTRA                   =>  1,
+
+    # Web (WebDAV/HTTPS) passwords, set by each user with
+    # 'ssh git@HOST htpasswd' (bcrypt; see the Containerfile).
+    HTPASSWD_FILE               =>  '/data/auth/htpasswd',
 
     ROLES => {
         READERS                 =>  1,
@@ -44,6 +48,7 @@
         'git-annex-shell ua',
         'ukm',      # admins: add/list/delete anyone's keys over ssh
         'sskm',     # users: add/replace their own extra keys over ssh
+        'htpasswd', # users: set their own web password over ssh
     ],
 );
 

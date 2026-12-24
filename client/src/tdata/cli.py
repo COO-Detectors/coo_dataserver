@@ -1,6 +1,7 @@
 """Command line interface: tdata COMMAND ..."""
 
 import argparse
+import getpass
 import sys
 
 from . import __version__
@@ -34,6 +35,8 @@ def main(argv=None):
     c = sub.add_parser("update", help="send your changes to the server")
     c.add_argument("-m", "--message")
     sub.add_parser("status", help="show local changes and missing files")
+    sub.add_parser("web-password",
+                   help="set your password for the web/WebDAV side")
     c = sub.add_parser("get", help="download content of some files")
     c.add_argument("paths", nargs="+")
     c = sub.add_parser("drop", help="free local space for some files")
@@ -61,6 +64,11 @@ def main(argv=None):
             td.pull(a.folder)
         elif a.cmd == "update":
             td.update(a.folder, a.message)
+        elif a.cmd == "web-password":
+            p1 = getpass.getpass("New web password: ")
+            if p1 != getpass.getpass("Repeat it: "):
+                raise TdataError("passwords do not match")
+            td.web_password(p1)
         elif a.cmd == "status":
             td.status(a.folder)
         elif a.cmd == "get":

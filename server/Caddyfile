@@ -1,0 +1,13 @@
+# Public HTTPS front for the WebDAV/HTTP file server (rclone).
+#
+# DOMAIN is the server's public DNS name. Caddy gets and renews its
+# Let's Encrypt certificate automatically (needs ports 80 and 443 reachable
+# and the name pointing here). With DOMAIN=localhost it uses Caddy's own
+# local CA instead, for testing.
+{$DOMAIN} {
+	# Logins are checked by rclone (htpasswd), so Caddy just passes the
+	# Authorization header through.
+	reverse_proxy webdav:8080
+
+	header Strict-Transport-Security "max-age=31536000"
+}

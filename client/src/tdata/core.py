@@ -42,20 +42,29 @@ class Runner:
             # No terminal for a passphrase prompt: fail fast instead of
             # hanging. Use ssh-agent (or a key without passphrase).
             self.env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+        if self.env.get("GIT_SSH_COMMAND") or self.env.get("GIT_SSH"):
+            # git-annex ignores GIT_SSH_COMMAND unless told to use it; keep
+            # git and git-annex on the same ssh command.
+            self.env.setdefault("GIT_ANNEX_USE_GIT_SSH", "1")
         self.flags = 0
         if batch and os.name == "nt":
             self.flags = subprocess.CREATE_NO_WINDOW
 
-    def run(self, args, cwd=None, check=True, capture=False, quiet=False):
+    def run(self, args, cwd=None, check=True, capture=False, quiet=False,
+            input=None):
         if not quiet:
             self.out("$ " + " ".join(shlex.quote(a) for a in args))
         try:
             proc = subprocess.Popen(
-                args, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
+                args, cwd=cwd, env=self.env,
+                stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace", creationflags=self.flags)
         except FileNotFoundError:
             raise TdataError(f"'{args[0]}' is not installed or not on PATH")
+        if input is not None:
+            proc.stdin.write(input)
+            proc.stdin.close()
         lines = []
         for line in proc.stdout:
             line = line.rstrip("\r\n")
@@ -191,16 +200,37 @@ class Tdata:
 
     # ---- commands ----
 
-    def list(self):
+    def _ssh(self, *command):
+        """ssh argv for running a gitolite command on the server."""
         u = urlsplit(self.server() if "://" in self.server()
                      else "ssh://" + self.server().rstrip(":"))
-        args = ["ssh"]
+        # Same ssh command git and git-annex use (GIT_SSH_COMMAND, if set).
+        args = shlex.split(self.r.env.get("GIT_SSH_COMMAND") or "ssh",
+                           posix=(os.name != "nt"))
         if u.port:
             args += ["-p", str(u.port)]
-        if self.r.env.get("GIT_SSH_COMMAND", "").endswith("BatchMode=yes"):
-            args += ["-o", "BatchMode=yes"]
-        args += [f"{u.username or 'git'}@{u.hostname}", "info"]
-        text = self.r.run(args, capture=True)
+        return args + [f"{u.username or 'git'}@{u.hostname}", *command]
+
+    def whoami(self):
+        """Your user name on the server (also your web login)."""
+        text = self.r.run(self._ssh("info"), capture=True, quiet=True)
+        m = re.search(r"^hello (\S+),", text, re.M)
+        if not m:
+            raise TdataError("could not read your user name from the server")
+        return m.group(1)
+
+    def web_password(self, password):
+        """Set your password for the web (HTTPS/WebDAV) side."""
+        if not password or "\n" in password or len(password) < 10:
+            raise TdataError("use a password of at least 10 characters")
+        user = self.whoami()
+        # gitolite's htpasswd command reads the new password from stdin.
+        self.r.run(self._ssh("htpasswd"), capture=True, input=password + "\n")
+        self.r.out(f"done: web login is '{user}' with your new password")
+        return user
+
+    def list(self):
+        text = self.r.run(self._ssh("info"), capture=True)
         names = []
         for line in text.splitlines():
             m = re.match(r"^\s*(R?\s*W?)\s+(\S+)$", line)
@@ -226,6 +256,8 @@ class Tdata:
         self.r.git("init", "-q", cwd=d)
         self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
         self.r.annex("init", "-q", cwd=d)
+        # The creator keeps a full copy: 'pull' downloads everything new.
+        self.r.annex("wanted", ".", "anything", cwd=d)
         ga = d / ".gitattributes"
         if not ga.exists():
             ga.write_text(f"* annex.largefiles={LARGEFILES}\n"
@@ -259,6 +291,13 @@ class Tdata:
 
     def pull(self, folder=None):
         d = self.dataset_dir(folder)
+        # 'get --auto' fetches what this copy wants; with nothing set it
+        # fetches nothing (the server's copy satisfies git-annex). Copies
+        # made by older versions of tdata may lack the setting.
+        wanted = self.r.annex("wanted", ".", cwd=d, capture=True, quiet=True,
+                              check=False).strip()
+        if not wanted:
+            self.r.annex("wanted", ".", "anything", cwd=d)
         self.r.annex("sync", "--no-push", "--no-content", "origin", cwd=d)
         self.r.annex("get", "--auto", "--from", "origin", ".", cwd=d)
         self.r.out("done: up to date with the server")

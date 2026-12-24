@@ -19,3 +19,9 @@ AllowStreamLocalForwarding no
 PermitTunnel no
 PrintMotd no
 LogLevel INFO
+
+# OpenSSH 10 penalises source addresses after failed logins. Behind
+# container port forwarding every client arrives from the same gateway
+# address, so one user's mistakes would lock everyone out. Only key login
+# is allowed, so the brute-force protection gains little here.
+PerSourcePenalties no

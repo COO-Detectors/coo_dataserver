@@ -11,6 +11,7 @@ this package only runs them in the right order.
     tdata pull                        get the latest version from the server
     tdata update [-m MESSAGE]         send your changes to the server
     tdata status
+    tdata web-password                set your password for the web/WebDAV side
     tdata get PATH...                 download content of some files
     tdata drop PATH...                free local space (server keeps a copy)
     tdata gui                         open the window (also: no arguments)
