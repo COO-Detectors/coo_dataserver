@@ -271,6 +271,9 @@ tdata drop big/*.root                       # free space; the server keeps a cop
 - **Rights are checked up front.** `create` stops with a message if you're
   not in `creators`, and `update` stops before committing anything if you can
   only read the dataset. `tdata status` and `tdata list` show your access.
+  The GUI greys out Create and Update when the server says you can't use
+  them, with the reason underneath; if the server can't be reached it
+  leaves them on and the action itself reports the problem.
 - Dataset names are used as-is on the server. `tdata config prefix data/`
   would put them all under one folder instead.
 - Files over 64 kB go into git-annex. Smaller files (configs, notes, scripts)
@@ -315,6 +318,9 @@ using git-annex 10.20261208 on the client:
   `tdata update` is refused before committing, and a raw `git push` is
   denied by gitolite; an uploader's update reaches the server and another
   user's `pull` gets it; after `roles del` the uploader is read-only again.
+- GUI (under Xvfb): a reader sees Create and Update greyed with the
+  reason; a creator in their own dataset sees both on; outside a dataset
+  only Create follows the role; with the server down nothing is greyed.
 - Checkouts are `annex.private` and untrusted: the server's `uuid.log`
   lists only the creator's copy and the server itself.
 - Web side (Caddy with its local CA, rclone 1.76.1): no login or a wrong

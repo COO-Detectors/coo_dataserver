@@ -248,6 +248,20 @@ class Tdata:
         path = path.strip("/")
         return path[:-4] if path.endswith(".git") else path
 
+    def rights_for(self, folder=None):
+        """(user, can_create, access) with one call to the server.
+
+        access is "RW" or "R" for the dataset in folder, "" if you have no
+        access to it, and None if folder isn't a dataset checkout.
+        """
+        user, can_create, repos = self.rights()
+        try:
+            d = self.dataset_dir(folder)
+        except TdataError:
+            return user, can_create, None
+        name = self._repo_name(self.r.config("remote.origin.url", cwd=d) or "")
+        return user, can_create, repos.get(name, "")
+
     def _access(self, d):
         """'R' or 'RW' for the dataset in folder d (None if not listed)."""
         name = self._repo_name(self.r.config("remote.origin.url", cwd=d) or "")

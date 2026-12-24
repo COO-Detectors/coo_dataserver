@@ -63,9 +63,15 @@ def gui():
     log.grid(row=6, column=0, columnspan=3, sticky="nsew")
     frm.rowconfigure(6, weight=1)
     status = ttk.Label(frm, text="ready")
-    status.grid(row=7, column=0, columnspan=3, sticky="w")
+    status.grid(row=8, column=0, columnspan=3, sticky="w")
 
     buttons = []
+    by_title = {}
+    busy = [False]
+    # What the server lets you do: None = unknown (button stays usable;
+    # the action itself still checks), True/False = allowed or not.
+    rights = {"Create": None, "Update": None}
+    hint = ttk.Label(frm, text="", foreground="gray40")
 
     def need_name():
         if not name.get().strip():
@@ -103,7 +109,52 @@ def gui():
             return
         start("Web password", lambda: td.web_password(p1))
 
+    def apply_rights():
+        """Enable buttons, greying Create/Update if the server says no."""
+        if busy[0]:
+            return
+        for b in buttons:
+            b.state(["!disabled"])
+        for title, ok in rights.items():
+            if ok is False:
+                by_title[title].state(["disabled"])
+
+    check_gen = [0]
+    check_timer = [None]
+
+    def check_rights():
+        """Ask the server (in the background) what you may do."""
+        check_gen[0] += 1
+        gen, f = check_gen[0], folder.get()
+
+        def work():
+            try:
+                user, can_create, access = td.rights_for(f or None)
+            except Exception:
+                msgs.put(("rights", gen, None, None, ""))
+                return
+            notes = []
+            if not can_create:
+                notes.append(f"Create is off: '{user}' isn't in 'creators' "
+                             "(ask an admin)")
+            if access in ("R", ""):
+                notes.append(f"Update is off: '{user}' can only read this "
+                             "dataset (ask an admin or the dataset's owner)")
+            msgs.put(("rights", gen, can_create,
+                      None if access is None else access == "RW",
+                      ";  ".join(notes)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def check_soon(*_):
+        # Folder typed or browsed: check again once typing pauses.
+        if check_timer[0]:
+            root.after_cancel(check_timer[0])
+        check_timer[0] = root.after(600, check_rights)
+
+    folder.trace_add("write", check_soon)
+
     def start(title, fn):
+        busy[0] = True
         for b in buttons:
             b.state(["disabled"])
         status.config(text=f"{title}: running...")
@@ -124,9 +175,11 @@ def gui():
                        command=lambda t=title, f=fn: start(t, f))
         b.grid(row=0, column=i, padx=2)
         buttons.append(b)
+        by_title[title] = b
     b = ttk.Button(bar, text="Web password...", command=web_password)
     b.grid(row=0, column=len(actions), padx=(16, 2))
     buttons.append(b)
+    hint.grid(row=7, column=0, columnspan=3, sticky="w")
 
     def append(text):
         log.config(state="normal")
@@ -138,10 +191,18 @@ def gui():
         try:
             while True:
                 m = msgs.get_nowait()
-                if isinstance(m, tuple):
+                if isinstance(m, tuple) and m[0] == "rights":
+                    _, gen, can_create, can_update, note = m
+                    if gen == check_gen[0]:     # ignore stale answers
+                        rights["Create"], rights["Update"] = (can_create,
+                                                              can_update)
+                        hint.config(text=note)
+                        apply_rights()
+                elif isinstance(m, tuple):
                     _, title, err = m
-                    for b in buttons:
-                        b.state(["!disabled"])
+                    busy[0] = False
+                    apply_rights()
+                    check_rights()      # server, folder or rights may differ
                     if err:
                         append("ERROR: " + err)
                         status.config(text=f"{title}: failed")
@@ -155,6 +216,7 @@ def gui():
         root.after(100, poll)
 
     poll()
+    check_rights()
     root.mainloop()
 
 
