@@ -30,20 +30,28 @@ client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀─
 ## Server
 
 ```bash
-mkdir -p data/www data/auth data/caddy
+mkdir -p data/www data/auth
 export ADMIN_KEY="$(cat ~/.ssh/id_ed25519.pub)"   # first start only
-export DOMAIN=data.example.org                    # public DNS name for HTTPS
+export WEB_URL=https://data.example.org:4443      # public web address
 podman compose up -d --build                      # or: docker compose up -d --build
 ```
 
-- ssh: port 2222 (`SSH_PORT`). Web: ports 80 and 443 (`HTTP_PORT`,
-  `HTTPS_PORT`), served by Caddy. rclone itself is not published.
-- Rootless podman can't bind ports below 1024 by default. Either allow it
-  (`sysctl net.ipv4.ip_unprivileged_port_start=80`) or publish high ports
-  and forward 80/443 to them.
+- ssh: port 2222 (`SSH_PORT`), for git, git-annex and the admin commands.
+- Web: rclone serves plain HTTP on `127.0.0.1:8080` (`WEB_BIND`,
+  `WEB_PORT`). Put a reverse proxy on the same host in front of it for
+  HTTPS (see "Running on a Synology DiskStation"). Never publish that port
+  beyond the host: logins would travel unencrypted.
+- Or let the bundled **Caddy** do HTTPS: `mkdir -p data/caddy`, set
+  `DOMAIN`, and add `--profile caddy` to every compose command. Caddy gets
+  Let's Encrypt certificates itself, which only works if ports **80 and
+  443** are reachable from the internet (on `HTTP_PORT`/`HTTPS_PORT`
+  forwarded from 80/443). Let's Encrypt never checks other ports. Rootless
+  podman can't bind ports below 1024 by default: allow it
+  (`sysctl net.ipv4.ip_unprivileged_port_start=80`) or forward to high
+  ports.
 - Everything persistent is under `./data`: `git/` is the gitolite home,
   `www/` holds the served checkouts, `ssh/` holds the host keys, `auth/`
-  holds the web passwords, `caddy/` holds the TLS certificates.
+  holds the web passwords, `caddy/` holds Caddy's TLS certificates (if used).
   Repos and checkouts share one mount so the web copy can share disk
   blocks with the repo (reflink on btrfs/XFS, or hard link) instead of
   taking the space twice.
@@ -60,8 +68,11 @@ build arg, default 45). It uses Fedora's `gitolite3`, `git-annex`,
 |---|---|---|
 | `ADMIN_KEY` / `ADMIN_KEY_FILE` | | admin public key, used on first start |
 | `ADMIN_NAME` | `admin` | gitolite name for that key |
-| `DOMAIN` | `localhost` | public DNS name; Caddy gets a Let's Encrypt certificate for it (`localhost` = Caddy's local test CA). Also used in the HTTP-only message |
-| `WEB_URL` | `https://DOMAIN` | public web address shown in the HTTP-only message, if it differs |
+| `WEB_URL` | `https://DOMAIN` | public web address (with port, if not 443), shown in the HTTP-only message |
+| `WEB_BIND` / `WEB_PORT` | `127.0.0.1` / `8080` | where rclone's plain-HTTP port is published, for a reverse proxy on the same host |
+| `SSH_PORT` | `2222` | published ssh port |
+| `DOMAIN` | `localhost` | with `--profile caddy`: the public DNS name Caddy gets a certificate for (`localhost` = Caddy's local test CA) |
+| `HTTP_PORT` / `HTTPS_PORT` | `80` / `443` | with `--profile caddy`: Caddy's published ports |
 | `SHARE_DEFAULT` | `true` | publish repos on the web side unless the repo's config says otherwise |
 | `RESYNC_INTERVAL` | `600` | seconds between checks for changes the hooks missed; 0 = off |
 | `DROP_UNUSED_INTERVAL` | `86400` | seconds between removals of old content from each web copy; 0 = never |
@@ -156,15 +167,13 @@ fail; run it again.
 
 ### Web access (HTTPS, WebDAV, browser)
 
-`https://DOMAIN/` shows a browsable listing of every published dataset,
+The public address (`WEB_URL`) shows a browsable listing of every published dataset,
 and the same address works as a read-only WebDAV drive: Windows "Map
 network drive", macOS Finder "Connect to Server", Linux file managers
-(`davs://DOMAIN/`), or `rclone`.
+(`davs://NAME:PORT/`), or `rclone`.
 
-- **Caddy** handles HTTPS. It gets and renews a Let's Encrypt certificate
-  for `DOMAIN` automatically. This needs the name to point at the server
-  and ports 80 and 443 to be reachable from the internet. It also sends
-  an HSTS header.
+- **HTTPS** comes from the reverse proxy in front (DSM on a DiskStation),
+  or from the optional Caddy service, which also sends an HSTS header.
 - **rclone** serves `data/www` read-only (`--read-only`, and the folder is
   mounted read-only). It follows the annex links (`--copy-links`) and hides
   `.git*` paths. New files show up within seconds.
@@ -185,6 +194,42 @@ network drive", macOS Finder "Connect to Server", Linux file managers
 - Windows Explorer's built-in WebDAV client has a registry file-size limit
   (`FileSizeLimitInBytes`), which may block large detector files. rclone,
   Cyberduck or WinSCP don't have that limit.
+
+### Running on a Synology DiskStation
+
+The DiskStation's Container Manager runs the compose file with Docker,
+and DSM's built-in reverse proxy provides HTTPS with the NAS's own
+certificate, on a port of your choice (e.g. 4443). Synology volumes are
+btrfs, so the web copies share disk blocks with the repos (reflinks).
+
+1. **Certificate:** in DSM, Control Panel > Security > Certificate, make
+   sure there's a valid certificate for the public name (e.g.
+   `coo-nas.caltech.edu`). DSM's own Let's Encrypt option needs port 80
+   reachable from the internet too; otherwise import a certificate.
+2. **Project:** copy this repo to a shared folder (e.g.
+   `/volume1/docker/coo_dataserver`), create `data/www` and `data/auth`
+   in it, and add a `.env` file next to `compose.yaml`:
+   ```
+   ADMIN_KEY=ssh-ed25519 AAAA... you@laptop
+   WEB_URL=https://coo-nas.caltech.edu:4443
+   SSH_PORT=2222
+   ```
+   In Container Manager > Project > Create, choose that folder and the
+   existing `compose.yaml`, and let it build. (Or over ssh as an admin:
+   `sudo docker compose up -d --build`.)
+3. **Reverse proxy:** Control Panel > Login Portal > Advanced > Reverse
+   Proxy > Create. Source: HTTPS, host `coo-nas.caltech.edu`, port 4443,
+   with HSTS enabled. Destination: HTTP, `localhost`, port 8080. Then in
+   the certificate settings, assign the certificate to this entry.
+4. **Firewall and router:** open 4443 (web) and the ssh port (2222) to the
+   outside, and nothing else from this project. rclone's port 8080 stays
+   on the NAS's loopback.
+5. Users set `tdata config server ssh://git@coo-nas.caltech.edu:2222`.
+
+Not tested on a DiskStation yet: Container Manager's Docker version,
+ownership of `./data` (rootful Docker; set `GIT_UID`/`GIT_GID` if files
+should belong to a NAS user), and whether DSM's proxy needs larger
+timeouts for very large downloads.
 
 ### HTTP-only folders (plain data, not datasets)
 

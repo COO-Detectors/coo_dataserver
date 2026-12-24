@@ -7,7 +7,9 @@ ssh-keygen on this machine; skipped otherwise. From the repo root:
 
 It builds the image as localhost/coo-dataserver:test, copies compose.yaml
 into a temporary folder, starts all three services on free ports with
-throwaway keys, runs the checks in order, then removes everything.
+throwaway keys, runs the checks in order, then removes everything. The
+web side is checked both through the bundled Caddy (--profile caddy) and
+directly on rclone's localhost port, as a reverse proxy would reach it.
 
 Settings (environment):
     COO_TEST_SKIP_BUILD=1   use the existing localhost/coo-dataserver:test
@@ -39,6 +41,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 CLIENT_SRC = REPO / "client" / "src"
 IMAGE = "localhost/coo-dataserver:test"
+WEB_URL = "https://coo-test.example:4443"   # as a reverse proxy would publish
 WEB_PASSWORD = "integration-test-pw-1"
 
 S = None        # the running server (set up once for the module)
@@ -138,8 +141,8 @@ class Server:
         self.tmp = Path(tempfile.mkdtemp(prefix="coo-dataserver-test-"))
         (self.tmp / "keys").mkdir()
         self.project = "cootest" + self.tmp.name.rsplit("-", 1)[-1].lower()
-        self.ssh_port, self.https_port, self.http_port = (
-            free_port(), free_port(), free_port())
+        self.ssh_port, self.https_port, self.http_port, self.web_port = (
+            free_port(), free_port(), free_port(), free_port())
         self.compose = compose_cmd()
         self.users = {}
 
@@ -161,7 +164,9 @@ class Server:
 
         self.admin = self.user("admin")
         self.env = dict(os.environ, ADMIN_NAME="admin", ADMIN_KEY=self.admin.pub,
-                        DOMAIN="localhost", SSH_PORT=str(self.ssh_port),
+                        DOMAIN="localhost", WEB_URL=WEB_URL,
+                        WEB_PORT=str(self.web_port),
+                        SSH_PORT=str(self.ssh_port),
                         HTTP_PORT=str(self.http_port),
                         HTTPS_PORT=str(self.https_port))
         self.compose_run("up", "-d")
@@ -180,7 +185,8 @@ class Server:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def compose_run(self, *args, check=True):
-        return run(self.compose + ["-p", self.project, *args], cwd=self.tmp,
+        return run(self.compose + ["-p", self.project, "--profile", "caddy",
+                                   *args], cwd=self.tmp,
                    env=self.env, check=check)
 
     def user(self, name):
@@ -206,12 +212,14 @@ class Server:
 
     # -- web side --
 
-    def web(self, path, auth=(None, None), method="GET"):
-        """(status, body bytes, headers) for an HTTPS request to Caddy."""
+    def web(self, path, auth=(None, None), method="GET", direct=False):
+        """(status, body bytes, headers) for an HTTPS request to Caddy, or
+        with direct=True a plain HTTP one to rclone's localhost port."""
         if auth == (None, None):
             auth = ("alice", WEB_PASSWORD)
-        req = urllib.request.Request(
-            f"https://localhost:{self.https_port}{path}", method=method)
+        base = (f"http://127.0.0.1:{self.web_port}" if direct
+                else f"https://localhost:{self.https_port}")
+        req = urllib.request.Request(base + path, method=method)
         if auth:
             token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
             req.add_header("Authorization", "Basic " + token)
@@ -425,6 +433,17 @@ class ServerTest(unittest.TestCase):
             S.web("/run7/late.bin")), 60, "late.bin on the web")
         self.assertEqual(got, data)
 
+    def test_16b_reverse_proxy_port(self):
+        """rclone's own port, for a reverse proxy on the same host: same
+        logins and content, published on 127.0.0.1 only."""
+        self.assertEqual(S.web("/", auth=None, direct=True)[0], 401)
+        status, body, _ = S.web("/run7/big.bin", direct=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, S.users["alice"].path("run7", "big.bin").read_bytes())
+        ports = run(["podman", "port", S.container("webdav")]).stdout
+        self.assertIn(f"127.0.0.1:{S.web_port}", ports)
+        self.assertNotIn("0.0.0.0", ports)
+
     # ---- HTTP-only folders ----
 
     def test_17_http_only_folder(self):
@@ -435,6 +454,7 @@ class ServerTest(unittest.TestCase):
                       check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("served over HTTPS only", p.stdout)
+        self.assertIn(WEB_URL + "/photos/", p.stdout)
         self.assertRegex(alice.tdata("list").stdout, r"web only\s+photos")
         d = alice.path("photos-new")
         d.mkdir()
