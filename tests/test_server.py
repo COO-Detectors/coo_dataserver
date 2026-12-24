@@ -316,6 +316,11 @@ class ServerTest(unittest.TestCase):
         self.assertIn("read/write  run7", alice.tdata("list").stdout)
         self.assertIn("big.bin", S.server_git("run7", "ls-tree", "-r",
                                               "--name-only", "master"))
+        # the original's description names the user, not user@host:path
+        uuids = S.server_git("run7", "show", "git-annex:uuid.log")
+        self.assertIn("alice's original copy", uuids)
+        self.assertNotIn(socket.gethostname() + ":", uuids)
+        self.assertIn("* -text", alice.path("run7", ".gitattributes").read_text())
 
     def test_08_checkout_is_private_and_untrusted(self):
         bob = S.users["bob"]

@@ -251,7 +251,12 @@ class TestCreate(WithTools):
         td.create("new", target, "msg")
         self.assertGreaterEqual(r.ran("git", "init"), 0)
         self.assertGreaterEqual(r.ran("git", "push"), 0)
-        self.assertTrue((target / ".gitattributes").exists())
+        attrs = (target / ".gitattributes").read_text()
+        self.assertIn("* -text\n", attrs)          # no CRLF conversion
+        self.assertIn("annex.largefiles=", attrs)
+        # neutral description, not user@hostname:path
+        init = r.calls[r.ran("git", "annex", "init")][0]
+        self.assertEqual(init[-1], "alice's original copy")
         # the original copy is not made private or untrusted
         self.assertEqual(r.ran("git", "config", "annex.private"), -1)
         self.assertEqual(r.ran("git", "annex", "untrust"), -1)

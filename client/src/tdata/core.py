@@ -316,12 +316,18 @@ class Tdata:
         self.r.out(f"creating dataset {name} from {d}")
         self.r.git("init", "-q", cwd=d)
         self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
-        self.r.annex("init", "-q", cwd=d)
+        # The description is stored on the server; without one git-annex
+        # uses user@hostname:path, which leaks local account details.
+        self.r.annex("init", "-q", f"{user}'s original copy", cwd=d)
         # The creator keeps a full copy: 'pull' downloads everything new.
         self.r.annex("wanted", ".", "anything", cwd=d)
         ga = d / ".gitattributes"
         if not ga.exists():
-            ga.write_text(f"* annex.largefiles={LARGEFILES}\n"
+            # -text: store every file byte for byte. Without it, Git for
+            # Windows (core.autocrlf=true) turns LF into CRLF in small
+            # files kept in git, so copies differ between systems.
+            ga.write_text(f"* -text\n"
+                          f"* annex.largefiles={LARGEFILES}\n"
                           f".gitattributes annex.largefiles=nothing\n")
         if not self._commit_all(d, message or f"Create dataset {name}"):
             raise TdataError("nothing to commit")
