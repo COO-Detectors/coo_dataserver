@@ -78,6 +78,35 @@ def gui():
             raise TdataError("enter a dataset name")
         return name.get().strip()
 
+    def ask_download(what):
+        """Called from the worker thread: ask in the window, wait."""
+        done, answer = threading.Event(), ["no"]
+
+        def show():
+            w = tk.Toplevel(root)
+            w.title("Download data?")
+            w.transient(root)
+            ttk.Label(w, text=what + "\n\nDownload it now?", wraplength=440,
+                      padding=12).pack()
+            bf = ttk.Frame(w, padding=(12, 0, 12, 12))
+            bf.pack()
+
+            def pick(a):
+                answer[0] = a
+                w.destroy()
+            ttk.Button(bf, text="Download", command=lambda: pick("yes")
+                       ).pack(side="left", padx=4)
+            ttk.Button(bf, text="Download, don't ask again",
+                       command=lambda: pick("always")).pack(side="left", padx=4)
+            ttk.Button(bf, text="File names only", command=lambda: pick("no")
+                       ).pack(side="left", padx=4)
+            w.protocol("WM_DELETE_WINDOW", lambda: pick("no"))
+            w.bind("<Destroy>", lambda e: e.widget is w and done.set())
+            w.grab_set()
+        root.after(0, show)
+        done.wait()
+        return answer[0]
+
     def do_checkout():
         # Folder is where the dataset goes: an existing parent gets a
         # subfolder named after the dataset.
@@ -85,7 +114,7 @@ def gui():
         f = Path(folder.get())
         if f.exists() and any(f.iterdir()):
             f = f / Path(n).name
-        d = td.checkout(n, f, data=with_data.get())
+        d = td.checkout(n, f, data=with_data.get(), confirm=ask_download)
         root.after(0, folder.set, str(d))
 
     actions = [

@@ -45,7 +45,7 @@ class FakeRunner(Runner):
     """Records commands; answers git config, ssh and rev-parse from tables."""
 
     def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
-                 web_only="", refs=("HEAD",)):
+                 web_only="", refs=("HEAD",), missing="100\n200\n"):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
         self.calls = []
@@ -57,6 +57,7 @@ class FakeRunner(Runner):
         self.toplevel = toplevel
         self.web_only = web_only
         self.refs = set(refs)            # refs 'rev-parse --verify' finds
+        self.missing = missing           # 'annex find --not --in=here' sizes
 
     def _out(self, line):
         self.lines.append(line)
@@ -83,6 +84,8 @@ class FakeRunner(Runner):
                     raise TdataError("config not set")
                 value = ""
             result = value
+        elif args[:3] == ["git", "annex", "find"] and "--in=here" in args:
+            result = self.missing
         elif args[:3] == ["git", "diff", "--cached"]:
             return 1                     # "there are staged changes"
         elif args[:2] == ["git", "rev-parse"] and "--verify" in args:
@@ -307,6 +310,92 @@ class TestCheckout(WithTools):
         with self.assertRaises(TdataError):
             td.checkout("run42", self.tmp / "run42")
 
+    def test_download_size(self):
+        td, _ = make(missing="1000\n2000000\nunknown\n\n")
+        self.assertEqual(td.download_size(self.tmp), (2001000, 3, 1))
+
+    def test_human_size(self):
+        from tdata.core import human_size
+        self.assertEqual(human_size(999), "999 bytes")
+        self.assertEqual(human_size(1_200_000_000_000), "1.2 TB")
+        self.assertEqual(human_size(5 * 10**18), "5000.0 PB")
+
+    def test_asks_and_downloads(self):
+        td, r = make(missing="1200000000000\n")
+        asked = []
+        td.checkout("run42", self.tmp / "run42",
+                    confirm=lambda what: asked.append(what) or "yes")
+        self.assertIn("1.2 TB in 1 file", asked[0])
+        self.assertGreaterEqual(r.ran("git", "annex", "wanted", ".", "anything"), 0)
+        self.assertGreaterEqual(r.ran("git", "annex", "get"), 0)
+
+    def test_answer_no_keeps_names_only(self):
+        td, r = make()
+        td.checkout("run42", self.tmp / "run42", confirm=lambda w: "no")
+        self.assertGreaterEqual(r.ran("git", "annex", "wanted", ".", "present"), 0)
+        self.assertEqual(r.ran("git", "annex", "get"), -1)
+        self.assertIn("file names only", r.output())
+
+    def test_answer_always_stops_asking(self):
+        td, r = make()
+        td.checkout("run42", self.tmp / "run42", confirm=lambda w: "always")
+        self.assertGreaterEqual(r.ran("git", "config", "--global",
+                                      "tdata.askbeforedownload", "false"), 0)
+        self.assertGreaterEqual(r.ran("git", "annex", "get"), 0)
+        td2, r2 = make(config={"tdata.askbeforedownload": "false"})
+        td2.checkout("run42", self.tmp / "run43",
+                     confirm=lambda w: self.fail("asked again"))
+        self.assertGreaterEqual(r2.ran("git", "annex", "get"), 0)
+
+    def test_nothing_to_download_no_question(self):
+        td, r = make(missing="")
+        td.checkout("run42", self.tmp / "run42",
+                    confirm=lambda w: self.fail("asked"))
+        self.assertGreaterEqual(r.ran("git", "annex", "get"), 0)
+
+    def test_cli_prompt(self):
+        from tdata.cli import ask_download
+        import contextlib, io
+        for typed, want in [(["yes"], "yes"), (["N"], "no"), (["a"], "always"),
+                            (["maybe", "y"], "yes")]:
+            it = iter(typed)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ask_download("x", read=lambda p: next(it)), want)
+
+        def eof(p):
+            raise EOFError
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ask_download("x", read=eof), "no")
+
+    def test_full_copy(self):
+        td, r = make()
+        td.checkout("run42", self.tmp / "run42", full_copy="daq1")
+        self.assertEqual(r.ran("git", "config", "annex.private"), -1)
+        self.assertEqual(r.ran("git", "annex", "untrust"), -1)
+        init = r.ran("git", "annex", "init", "-q", "daq1 (full copy)")
+        semi = r.ran("git", "annex", "semitrust", "here")
+        get = r.ran("git", "annex", "get")
+        report = r.ran("git", "annex", "sync", "--only-annex", "--no-content",
+                       "origin")
+        # trust is set before anything reaches the server
+        self.assertTrue(0 <= init < semi < get < report)
+        self.assertGreaterEqual(r.ran("git", "annex", "group", "here", "backup"), 0)
+        self.assertGreaterEqual(r.ran("git", "annex", "wanted", "here", "standard"), 0)
+        self.assertGreaterEqual(r.ran("git", "config", "tdata.fullcopy", "true"), 0)
+
+    def test_full_copy_needs_write_access(self):
+        td, r = make()
+        with self.assertRaises(TdataError) as e:
+            td.checkout("beam/run7", self.tmp / "run7", full_copy="daq1")
+        self.assertIn("WRITERS alice", str(e.exception))
+        self.assertEqual(r.ran("git", "clone"), -1)       # nothing downloaded
+
+    def test_full_copy_label(self):
+        td, _ = make()
+        for bad in ["", "daq 1", "-x", "a/b"]:
+            with self.subTest(bad=bad), self.assertRaises(TdataError):
+                td.checkout("run42", self.tmp / "x", full_copy=bad)
+
     def test_no_data(self):
         td, r = make()
         td.checkout("run42", self.tmp / "run42", data=False)
@@ -320,6 +409,21 @@ class TestCheckout(WithTools):
         (d / "f").write_text("x")
         with self.assertRaises(TdataError):
             td.checkout("run42", d)
+
+
+class TestPull(WithTools):
+    def test_checkout_pull_does_not_report(self):
+        td, r = make(toplevel=self.tmp, config={"annex.uuid": "u-1", "annex.private": "true"})
+        td.pull(self.tmp)
+        self.assertEqual(r.ran("git", "annex", "sync", "--only-annex"), -1)
+
+    def test_full_copy_pull_reports_back(self):
+        td, r = make(toplevel=self.tmp, config={"annex.uuid": "u-1", "tdata.fullcopy": "true"})
+        td.pull(self.tmp)
+        self.assertTrue(0 <= r.ran("git", "annex", "get", "--auto")
+                        < r.ran("git", "annex", "sync", "--only-annex"))
+        td.status(self.tmp)
+        self.assertIn("full copy, counted as a backup", r.output())
 
 
 class TestUpdate(WithTools):

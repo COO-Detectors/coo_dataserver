@@ -8,6 +8,9 @@
 #   GIT_UID/GIT_GID  remap the git user's uid/gid to match host ownership
 #   SHARE_DEFAULT    true/false: publish a checkout for repos without an
 #                    explicit 'config httpshare.enabled' (default: true)
+#   UNTRUST_NEW_COPIES  true/false: mark copies of a dataset that appear
+#                    with no trust setting as untrusted (default: true); see
+#                    /usr/local/bin/annex-untrust-new
 #   DROP_UNUSED_INTERVAL  seconds between removals of old content from each
 #                    web checkout, 0 = never (default: 86400 = daily)
 #   RESYNC_INTERVAL  seconds between checks of all repos for changes the
@@ -93,6 +96,7 @@ WWW_ROOT=$WWW_ROOT
 REPO_BASE=$GIT_HOME/repositories
 STATE_DIR=$GIT_HOME/.annex-checkout
 SHARE_DEFAULT=$(bool "${SHARE_DEFAULT:-true}")
+UNTRUST_NEW_COPIES=$(bool "${UNTRUST_NEW_COPIES:-true}")
 DROP_UNUSED_INTERVAL=$(int DROP_UNUSED_INTERVAL "${DROP_UNUSED_INTERVAL:-86400}")
 WEB_URL=$web_url
 EOF

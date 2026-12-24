@@ -37,10 +37,11 @@ RUN f=/usr/local/share/coo-dataserver/local/commands/htpasswd \
  && sed -Ei "s/([\"'])-mb([\"'])/\1-Bb\2/" "$f" \
  && grep -Eq "[\"']-Bb[\"']" "$f" \
  && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/htpasswd, -mb changed to -Bb (bcrypt)' "$f"
-COPY server/annex-checkout /usr/local/bin/annex-checkout
+COPY server/annex-checkout server/annex-untrust-new /usr/local/bin/
 COPY server/sshd_config /etc/ssh/sshd_config
 COPY server/entrypoint.sh /usr/local/sbin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/sbin/entrypoint.sh \
+RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/bin/annex-untrust-new \
+        /usr/local/sbin/entrypoint.sh \
         /usr/local/share/coo-dataserver/local/commands/* \
         /usr/local/share/coo-dataserver/local/hooks/common/* \
         /usr/local/share/coo-dataserver/local/triggers/*

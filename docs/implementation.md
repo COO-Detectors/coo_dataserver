@@ -12,6 +12,7 @@ How the server and the `tdata` client work inside. To run a server, see the
 - [Web side: rclone, logins, HTTPS](#web-side-rclone-logins-https)
 - [HTTP-only folders](#http-only-folders)
 - [The client (tdata)](#the-client-tdata)
+- [Copies, trust and the append-only server](#copies-trust-and-the-append-only-server)
 - [Security notes](#security-notes)
 
 ## Overview
@@ -91,7 +92,7 @@ storing everything twice.
 ## gitolite: access and our additions
 
 [gitolite/gitolite.rc](../gitolite/gitolite.rc) enables these commands over
-ssh: `help`, `desc`, `info`, `perms`, `writable`, `D`, `git-config`,
+ssh: `help`, `desc`, `info`, `perms`, `writable`, `git-config`,
 `git-annex-shell`, `ukm`, `sskm`, `htpasswd`, `web-only` and `roles`. It
 also allows `httpshare.*` repo config from gitolite.conf
 (`GIT_CONFIG_KEYS`), and defines the per-dataset `READERS` and `WRITERS`
@@ -110,7 +111,7 @@ repo gitolite-admin             # admin only; VREF/NAME keeps keydir/ flat
 
 repo [a-zA-Z0-9].*              # datasets: wildcard ("wild") repos
     C       =   @creators       # create by pushing to a new name
-    RW+     =   CREATOR         # the creator owns it
+    RW      =   CREATOR         # the creator owns it (no rewinds: RW, not RW+)
     RW      =   WRITERS @uploaders
     R       =   @all
 ```
@@ -129,7 +130,7 @@ letters, digits, `_`, `.`, `-`, `+` and `/`, starting with a letter or digit
 | `commands/web-only` | command | lists HTTP-only folders (used by `tdata list`) |
 | `lib/Gitolite/Triggers/FlatKeys.pm` | INPUT trigger | rejects `ukm add`/`sskm` key names that aren't flat (`USER.pub`, `USER@LABEL.pub`) |
 | `lib/Gitolite/Triggers/HttpOnly.pm` | INPUT trigger | stops git and git-annex access to HTTP-only names with a message |
-| `hooks/common/post-receive` | repo hook | queues a web-copy refresh after every push |
+| `hooks/common/post-receive` | repo hook | after every push: if the git-annex branch changed, untrusts new copies (`/usr/local/bin/annex-untrust-new`); then queues a web-copy refresh |
 | `hooks/common/post-update-annex` | repo hook | same, when git-annex records new content (e.g. `git annex copy --to` with no push) |
 | `triggers/annex-checkout-all` | POST_COMPILE trigger | after a gitolite-admin push (and at start), refreshes all changed repos in the background |
 
@@ -212,9 +213,10 @@ Design points:
 - **Checkouts are throwaway.** `checkout` sets `annex.private` *before*
   `git annex init` (so the server's records never mention the copy) and
   marks it untrusted (git-annex never counts it as a backup). A dataset made
-  with `create` is the original and stays a normal, trusted copy, with the
-  neutral description `"<user>'s original copy"` (git-annex's default,
-  `user@host:path`, would leak local account details).
+  with `create` is the original: a normal, recorded copy with the neutral
+  description `"<user>'s original copy"` (git-annex's default,
+  `user@host:path`, would leak local account details). The server untrusts
+  it on its first push, like any copy nobody chose to count.
 - **Branches.** New datasets use `main`. `checkout` follows the server's
   HEAD; if that names a branch the repo doesn't have, it falls back to
   `main`, then `master`.
@@ -237,7 +239,56 @@ Design points:
 - **Windows.** No symlinks, so git-annex uses an "adjusted unlocked"
   branch. `create` runs `git annex adjust --unlock` when the filesystem is
   crippled; `clone`/`init` do it automatically for checkouts.
+- **Download size.** Before a full `checkout` downloads anything, it adds
+  up the sizes in git-annex's keys of the files not present (`git annex
+  find --not --in=here --format='${bytesize}\n'`), prints the total, and
+  (on a terminal or in the window) asks yes / no (names only) / always. The
+  "always" answer sets `tdata.askbeforedownload=false` in the global git
+  config; `--yes` skips the question once.
+- **Full copies.** `checkout --full-copy LABEL` checks write access first,
+  then: no `annex.private`; `annex init "LABEL (full copy)"`; `semitrust
+  here` *before* the first push (so the server's untrust hook leaves it
+  alone); `group here backup` + `wanted here standard` (keep everything);
+  `tdata.fullcopy=true` in the repo config; `get`; then `sync --only-annex
+  --no-content origin` to report. `pull` repeats that report after its
+  `get --auto`.
 - **Version.** From the git tag via setuptools-scm (`tdata --version`).
+
+## Copies, trust and the append-only server
+
+The server's copy is the master copy. Two server-side rules make sure no
+other copy is relied on unless someone chose it, and that the master copy
+can't be lost over ssh:
+
+- **Append-only content.** gitolite.rc sets
+  `GIT_ANNEX_SHELL_APPENDONLY=true`, which git-annex-shell honours: content
+  can be stored but never removed through it (`drop`/`move --from origin`
+  fail). git-annex's docs recommend pairing this with no history rewrites,
+  so gitolite.conf gives owners `RW` (not `RW+`), and gitolite's `D`
+  command is not enabled. Admins remove content or datasets on the server
+  directly.
+- **New copies are untrusted.** git-annex has no setting that makes new
+  clones untrusted by default; a copy is "semitrusted" (counted) unless
+  someone says otherwise. So when a push changes the git-annex branch,
+  [server/annex-untrust-new](../server/annex-untrust-new) runs in the
+  bare repo: every UUID in `uuid.log` with no entry in `trust.log`, except
+  the server's own, is marked untrusted (`git annex untrust UUID`, committed
+  to the server's git-annex branch; clients merge it at their next sync).
+  On a dataset's first push the server repo isn't git-annex-initialised
+  yet, so the script initialises it (`"coo-dataserver (master copy)"`).
+  Turned off with `UNTRUST_NEW_COPIES=false`.
+- **Deliberate copies count.** Anything with a trust entry is left alone:
+  full copies set `semitrust here` before their first push, and admins can
+  `semitrust`, `untrust` or mark `dead` any copy from a clone with write
+  access.
+
+Ordinary `tdata checkout`s are `annex.private` and untrust themselves, so
+they never reach the server's records at all; the hook is what catches
+`tdata create` originals and clones made by hand.
+
+These rules are in the initial gitolite.conf, which is installed once at
+first start: a server first started with an older image keeps its
+`RW+ = CREATOR` line until the admin repo is edited.
 
 ## Security notes
 

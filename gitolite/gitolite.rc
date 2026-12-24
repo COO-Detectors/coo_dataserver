@@ -1,5 +1,12 @@
 # gitolite.rc installed by the coo-dataserver image at every start
 # (set GITOLITE_MANAGE_RC=0 to keep local edits). Perl syntax.
+
+# The server's copy of the data is the master copy: git-annex-shell (run
+# by gitolite for every git-annex request over ssh) may add content but
+# never remove it, so 'git annex drop --from origin' and 'move --from' are
+# refused for everyone. Admins remove content on the server itself.
+$ENV{GIT_ANNEX_SHELL_APPENDONLY} = 'true';
+
 %RC = (
     # Files must be world-readable so the web container can serve the
     # shared content in /data/www.
@@ -45,7 +52,6 @@
         'info',
         'perms',
         'writable',
-        'D',
         'ssh-authkeys',
         'git-config',
         'git-annex-shell ua',

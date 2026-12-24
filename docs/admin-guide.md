@@ -28,7 +28,8 @@ This guide covers what we use; gitolite's documentation has the rest:
 - [Roles: creators and uploaders](#roles-creators-and-uploaders)
 - [Rights on one dataset](#rights-on-one-dataset)
 - [Web passwords](#web-passwords)
-- [Deleting a dataset](#deleting-a-dataset)
+- [Copies and trust (full copies, DAQ machines)](#copies-and-trust-full-copies-daq-machines)
+- [Removing data or a dataset](#removing-data-or-a-dataset)
 - [Per-dataset settings (admin repo)](#per-dataset-settings-admin-repo)
 - [HTTP-only folders](#http-only-folders)
 - [Bringing in existing repositories](#bringing-in-existing-repositories)
@@ -41,7 +42,7 @@ This guide covers what we use; gitolite's documentation has the rest:
 |---|---|
 | anyone with a key | read (check out, pull) every dataset; set their own web password; add their own extra keys (`sskm`) |
 | **creators** | also create new datasets; they own what they create |
-| a dataset's **owner** (its creator) | push to it; let others push to it (`perms`); delete it (`D`) |
+| a dataset's **owner** (its creator) | push to it; let others push to it (`perms`) |
 | **uploaders** | push to every dataset |
 | **admins** | manage keys (`ukm`) and roles (`roles`), and the admin repo |
 
@@ -130,18 +131,73 @@ take away someone's web access, delete their line from that file; rclone
 notices the change. Removing their keys alone doesn't remove their web
 password.
 
-## Deleting a dataset
+## Copies and trust (full copies, DAQ machines)
 
-Only the dataset's owner can delete it, with gitolite's `D` command (see
-`ssh git@HOST D -h`):
+git-annex keeps track of which copies of a dataset hold which files, and
+counts "trusted enough" copies before it lets anyone drop data. On this
+server **only two kinds of copy count**:
+
+- **the server itself**, which holds the master copy;
+- **full copies** made deliberately with `tdata checkout NAME --full-copy
+  LABEL`, e.g. on DAQ machines. They keep everything, report back to the
+  server on every `tdata pull`, and are *semitrusted*: counted, but
+  git-annex still checks they really have a file before relying on them.
+
+Everything else is **untrusted**: ordinary `tdata checkout`s (which also
+keep themselves out of the server's records), the original folder from
+`tdata create`, and any clone made by hand. The server enforces this: when
+a copy it has never heard of appears in a push, with no trust setting, the
+server marks it untrusted (`UNTRUST_NEW_COPIES`, on by default; see the
+[deployment guide](deployment.md#settings)).
+
+A full copy needs **write access** to the dataset, since reporting back is
+a push: make the DAQ account an uploader, or have the dataset's owner run
+`perms NAME + WRITERS daq1`.
+
+**Looking at and changing trust** is done with plain git-annex, from any
+copy of the dataset with write access (e.g. a `tdata checkout` of your
+own), then sent to the server:
 
 ```bash
-ssh git@HOST D unlock run42
-ssh git@HOST D rm run42
+git annex info --fast                      # lists trusted, semitrusted, untrusted copies
+git annex whereis FILE                     # which copies hold FILE
+git annex untrust "daq1 (full copy)"       # stop counting a copy
+git annex semitrust "lab-pc (some clone)"  # count a copy made by hand
+git annex dead "daq1 (full copy)"          # a retired or lost machine
+git annex sync --only-annex --no-content origin   # send the change to the server
 ```
 
-Its web copy disappears at the next re-sync. A deleted dataset is gone from
-the server; only backups and any `tdata create` original can bring it back.
+Copies are named by their description (or UUID, from `git annex info`).
+Mark a retired DAQ machine `dead`, so git-annex stops expecting files there.
+
+## Removing data or a dataset
+
+**The server never loses content over ssh.** It's append-only:
+
+- git-annex can add content to the server's datasets but not remove it, so
+  `git annex drop --from origin` (and `move --from origin`) is refused for
+  everyone, admins included;
+- nobody can rewind or delete branches (no forced pushes);
+- gitolite's `D` command (delete a repo) is turned off.
+
+So removal is an admin job on the server itself, inside the container:
+
+```bash
+docker compose exec -u git gitolite bash
+cd ~/repositories/run42.git
+git annex drop --force --key=KEY   # remove one file's content (key from 'git annex lookupkey FILE')
+```
+
+To remove a whole dataset, move it out of `repositories/` (keep it a while,
+or delete it once you're sure):
+
+```bash
+docker compose exec -u git gitolite mv /data/git/repositories/run42.git /data/git/removed-run42.git
+```
+
+Its web copy disappears at the next re-sync. Content dropped from the
+server is gone unless a full copy, a backup, or the creator's original
+still has it.
 
 ## Per-dataset settings (admin repo)
 

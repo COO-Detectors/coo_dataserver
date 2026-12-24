@@ -21,8 +21,25 @@ DEFAULT_PREFIX = ""   # e.g. "data/" to keep datasets in one folder
 BRANCH = "main"
 
 
+# git config (--global) that turns off the question before a download;
+# set by answering "always".
+ASK_KEY = "tdata.askbeforedownload"
+# git config (in the dataset) marking a full copy: 'pull' reports back.
+FULL_COPY_KEY = "tdata.fullcopy"
+
+
 class TdataError(Exception):
     pass
+
+
+def human_size(n):
+    """Bytes as text, decimal units like git-annex: 1234567 -> '1.2 MB'."""
+    if n < 1000:
+        return f"{n} bytes"
+    for unit in ("kB", "MB", "GB", "TB", "PB"):
+        n /= 1000
+        if n < 1000 or unit == "PB":
+            return f"{n:.1f} {unit}"
 
 
 # --------------------------------------------------------------------------
@@ -342,27 +359,122 @@ class Tdata:
         self.r.out(f"done: dataset {name} is on the server")
         return d
 
-    def checkout(self, name, folder=None, data=True):
+    def download_size(self, d):
+        """(bytes, files, files of unknown size) not yet present in d.
+
+        git-annex keys carry the file size, so this needs no download.
+        """
+        out = self.r.annex("find", "--not", "--in=here",
+                           "--format=${bytesize}\\n", ".", cwd=d,
+                           capture=True, quiet=True, check=False)
+        total = files = unknown = 0
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            files += 1
+            if line.isdigit():
+                total += int(line)
+            else:
+                unknown += 1
+        return total, files, unknown
+
+    def checkout(self, name, folder=None, data=True, confirm=None,
+                 full_copy=None):
+        """Clone a dataset. With data, download everything; if confirm is
+        given, it's called with a description of the download first and
+        returns "yes", "no" (file names only) or "always" (yes, and don't
+        ask again). full_copy="LABEL" makes a counted full copy instead."""
         self.check_tools()
         url = self.url(name)
         d = Path(folder or Path(name).name).resolve()
         if d.exists() and any(d.iterdir()):
             raise TdataError(f"{d} exists and is not empty")
+        if full_copy is not None:
+            label = self._full_copy_label(name, full_copy)
         self.r.git("clone", url, str(d))
         self._ensure_branch(d)
+        if full_copy is not None:
+            return self._make_full_copy(name, d, label)
         # A checkout is a throwaway working copy: keep it out of the
         # server's records (annex.private) and never count it as a backup
         # (untrusted), so nobody relies on a laptop copy of the data.
         self.r.git("config", "annex.private", "true", cwd=d)
         self.r.annex("init", "-q", cwd=d)
         self.r.annex("untrust", "here", cwd=d, capture=True, quiet=True)
+        if data:
+            data = self._confirm_download(d, confirm)
         # What 'pull' downloads from now on: everything, or only files
         # whose content is already here.
         self.r.annex("wanted", ".", "anything" if data else "present", cwd=d)
         if data:
             self.r.annex("get", "--from", "origin", ".", cwd=d)
-        self.r.out(f"done: {name} is in {d}")
+            self.r.out(f"done: {name} is in {d}")
+        else:
+            self.r.out(f"done: {name} is in {d} (file names only; download "
+                       f"with 'tdata get FILE...' or 'tdata get .')")
         return d
+
+    def _full_copy_label(self, name, label):
+        """Check a full copy is possible before anything is downloaded."""
+        label = label.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", label):
+            raise TdataError(f"full copy name '{label}' should be a short "
+                             "name like daq1 (letters, digits, . _ -)")
+        user, _, repos = self.rights()
+        if repos.get(self.repo_path(name)) != "RW":
+            raise TdataError(
+                f"a full copy reports back to the server, so '{user}' needs "
+                f"write access to {name}: ask an admin to make you an "
+                f"uploader, or the dataset's owner to run "
+                f"'ssh git@SERVER perms {name} + WRITERS {user}'")
+        return label
+
+    def _make_full_copy(self, name, d, label):
+        """A copy that keeps everything and counts as a backup (e.g. on a
+        DAQ machine): recorded on the server, semitrusted, in git-annex's
+        standard 'backup' group."""
+        self.r.annex("init", "-q", f"{label} (full copy)", cwd=d)
+        # Set before the server first hears of this copy: the server
+        # untrusts new copies that have no trust setting at all.
+        self.r.annex("semitrust", "here", cwd=d, capture=True, quiet=True)
+        self.r.annex("group", "here", "backup", cwd=d, capture=True,
+                     quiet=True)
+        self.r.annex("wanted", "here", "standard", cwd=d)
+        self.r.git("config", FULL_COPY_KEY, "true", cwd=d)
+        total, files, _ = self.download_size(d)
+        if files:
+            self.r.out(f"this full copy downloads {human_size(total)} in "
+                       f"{files} file{'' if files == 1 else 's'}")
+        self.r.annex("get", "--from", "origin", ".", cwd=d)
+        self._report(d)
+        self.r.out(f"done: full copy '{label}' of {name} is in {d}; it "
+                   f"counts as a backup. Keep it current with 'tdata pull'.")
+        return d
+
+    def _report(self, d):
+        """Tell the server what this copy holds (git-annex branch only)."""
+        self.r.annex("sync", "--only-annex", "--no-content", "origin", cwd=d)
+
+    def _confirm_download(self, d, confirm):
+        """Say how much a full checkout downloads; ask if confirm is set.
+        True = download everything."""
+        total, files, unknown = self.download_size(d)
+        if not files:
+            return True
+        what = (f"{human_size(total)} in {files} file"
+                f"{'' if files == 1 else 's'}")
+        if unknown:
+            what += f" (plus {unknown} of unknown size)"
+        self.r.out(f"this checkout downloads {what}")
+        if confirm is None or self.r.config(ASK_KEY, scope="--global") == "false":
+            return True
+        answer = confirm(f"This will download {what} into {d}.")
+        if answer == "always":
+            self.r.git("config", "--global", ASK_KEY, "false")
+            self.r.out(f"not asking again (undo: git config --global "
+                       f"--unset {ASK_KEY})")
+        return answer in ("yes", "always")
 
     def _ensure_branch(self, d):
         """Check out a branch if the clone left none.
@@ -395,6 +507,8 @@ class Tdata:
             self.r.annex("wanted", ".", "anything", cwd=d)
         self.r.annex("sync", "--no-push", "--no-content", "origin", cwd=d)
         self.r.annex("get", "--auto", "--from", "origin", ".", cwd=d)
+        if self.r.config(FULL_COPY_KEY, cwd=d) == "true":
+            self._report(d)
         self.r.out("done: up to date with the server")
 
     def update(self, folder=None, message=None):
@@ -432,6 +546,10 @@ class Tdata:
                        + f" (as '{user}')")
         except TdataError as e:
             self.r.out(f"your access:    unknown ({e})")
+        if self.r.config(FULL_COPY_KEY, cwd=d) == "true":
+            self.r.out("this copy:      full copy, counted as a backup")
+        elif self.r.config("annex.private", cwd=d) == "true":
+            self.r.out("this copy:      checkout, not counted as a backup")
         changes = self.r.git("status", "--short", cwd=d, capture=True,
                              quiet=True)
         missing = self.r.annex("find", "--not", "--in=here", cwd=d,

@@ -8,6 +8,23 @@ from . import __version__
 from .core import Tdata, TdataError
 
 
+def ask_download(what, read=input):
+    """Terminal question before a checkout's download."""
+    print(what)
+    while True:
+        try:
+            a = read("Continue? [yes / no = file names only / always = "
+                     "yes, don't ask again] ").strip().lower()
+        except EOFError:
+            return "no"
+        if a in ("y", "yes"):
+            return "yes"
+        if a in ("n", "no"):
+            return "no"
+        if a in ("a", "always"):
+            return "always"
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(
@@ -31,6 +48,11 @@ def main(argv=None):
     c.add_argument("dir", nargs="?")
     c.add_argument("--no-data", action="store_true",
                    help="only file names; use 'get' for content")
+    c.add_argument("-y", "--yes", action="store_true",
+                   help="don't ask before downloading")
+    c.add_argument("--full-copy", metavar="LABEL",
+                   help="keep everything and count as a backup (e.g. a DAQ "
+                        "machine); needs write access; LABEL names this copy")
     sub.add_parser("pull", help="get the latest version from the server")
     c = sub.add_parser("update", help="send your changes to the server")
     c.add_argument("-m", "--message")
@@ -59,7 +81,13 @@ def main(argv=None):
         elif a.cmd == "create":
             td.create(a.name, a.dir, a.message)
         elif a.cmd == "checkout":
-            td.checkout(a.name, a.dir, data=not a.no_data)
+            # Ask only when someone can answer; scripts just get the size.
+            ask = (None if a.yes or not sys.stdin.isatty()
+                   else ask_download)
+            if a.full_copy is not None and a.no_data:
+                raise TdataError("--full-copy keeps all data; drop --no-data")
+            td.checkout(a.name, a.dir, data=not a.no_data, confirm=ask,
+                        full_copy=a.full_copy)
         elif a.cmd == "pull":
             td.pull(a.folder)
         elif a.cmd == "update":

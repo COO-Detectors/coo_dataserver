@@ -177,6 +177,21 @@ dataset name from `tdata list`.
 tdata checkout run42-cosmics
 ```
 
+Before downloading, `tdata` says how much data that is and asks:
+
+```
+This will download 1.2 TB in 3456 files into /home/you/run42-cosmics.
+Continue? [yes / no = file names only / always = yes, don't ask again]
+```
+
+- **yes**: download everything.
+- **no**: keep only the file names; fetch what you need with `tdata get`.
+- **always**: download, and never ask again on this computer (undo with
+  `git config --global --unset tdata.askbeforedownload`).
+
+`--yes` skips the question for one checkout. In scripts (no terminal) it
+never asks; it just prints the size. The window asks the same question.
+
 Large dataset, and you only need some files? Get just the names first, then
 the files you want:
 
@@ -227,6 +242,30 @@ Dataset names: letters, digits, `-`, `_`, `.`, and `/` for sub-folders
 
 Every command also works from outside the dataset folder with
 `-C FOLDER`, e.g. `tdata -C run42-cosmics pull`.
+
+### Full copies (e.g. DAQ machines)
+
+An ordinary checkout is a throwaway copy that git-annex never counts as a
+backup. A machine that should keep **everything** and **count as a copy**,
+such as a DAQ machine, uses a full copy instead:
+
+```bash
+tdata checkout run42-cosmics --full-copy daq1
+```
+
+`daq1` is a short name for this copy, shown when anyone asks where data is
+stored. A full copy:
+
+- downloads everything, and `tdata pull` keeps downloading all new data;
+- tells the server what it holds, every time it pulls;
+- counts as a backup, so git-annex knows the data exists in two places.
+
+It needs write access to the dataset (uploader, or added by the dataset's
+owner), because reporting back means sending updates to the server. Keep
+it current with a scheduled `tdata -C /path/to/run42-cosmics pull` (cron
+on Linux and macOS, Task Scheduler on Windows). `tdata status` shows
+whether a folder is a full copy. If the machine is retired, ask the admin
+to mark the copy as gone.
 
 ### Good to know
 
@@ -326,7 +365,8 @@ Still stuck? Send the admin the command you ran and its full output.
 
 ```bash
 tdata list                               # what's there, what you can do
-tdata checkout NAME [--no-data]          # get a dataset
+tdata checkout NAME [--no-data]          # get a dataset (asks before a big download)
+tdata checkout NAME --full-copy LABEL    # a counted full copy (DAQ machines)
 tdata pull                               # get the latest changes
 tdata status                             # local changes, missing files, your access
 tdata get FILE...   /   tdata drop FILE...
@@ -365,6 +405,28 @@ git annex get --from origin .
 ```
 
 With `--no-data`: `git annex wanted . present` instead, and no `get`.
+
+Before the `get`, the download size comes from the sizes recorded in
+git-annex's keys, so nothing is downloaded to measure it:
+
+```bash
+git annex find --not --in=here --format='${bytesize}\n' .   # add these up
+```
+
+**`tdata checkout NAME --full-copy LABEL`**
+
+```bash
+git clone URL NAME && cd NAME
+git annex init "LABEL (full copy)"
+git annex semitrust here             # counted; set before the server hears of it
+git annex group here backup          # git-annex's standard "keep everything" group
+git annex wanted here standard
+git config tdata.fullcopy true       # so 'tdata pull' reports back
+git annex get --from origin .
+git annex sync --only-annex --no-content origin   # tell the server
+```
+
+Its `tdata pull` adds that last `sync` after the `get`.
 
 **`tdata pull`**
 
@@ -425,8 +487,13 @@ Things to keep in mind if you work by hand:
 - **Send content before (or with) the history.** Pushing only with git
   leaves files on the server that have no content yet; they show as broken
   links on the web until `git annex copy --to origin` sends them.
-- **Don't set up a checkout without `annex.private` and `untrust`**, or the
-  server's records will count your laptop as a copy of the data.
+- **Copies made by hand aren't counted.** The server marks any copy it
+  hasn't been told to trust as untrusted the first time it hears of it.
+  Still set `annex.private` and `untrust` in a throwaway checkout, so it
+  doesn't clutter the dataset's records at all.
+- **Nothing can be removed from the server over ssh**: `git annex drop
+  --from origin` is refused, and so is a forced push. Ask the admin if
+  something really has to go.
 - **New datasets use the branch `main`.** Older ones may use `master`;
   `git clone` checks out the dataset's default branch.
 

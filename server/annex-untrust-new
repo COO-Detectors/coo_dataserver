@@ -1,0 +1,37 @@
+#!/bin/bash
+# Untrust new copies of a dataset. Run in a bare repo (by the post-receive
+# hook when the git-annex branch changes).
+#
+# git-annex counts every copy it knows of as "semitrusted" unless told
+# otherwise. Copies made with 'tdata checkout' never show up here (they're
+# annex.private) and untrust themselves, but a clone made by hand, or the
+# original from 'tdata create', would otherwise count as a backup of the
+# data. So every copy listed in uuid.log that has *no* entry in trust.log,
+# except this server itself, is marked untrusted. Anything with an entry is
+# left alone: a 'tdata checkout --full-copy' (which sets itself semitrusted
+# before its first push), or a copy an admin trusted or untrusted on
+# purpose. Only the server and such deliberate copies count.
+set -u
+
+# shellcheck source=/dev/null
+. "${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}" 2>/dev/null || true
+[ "${UNTRUST_NEW_COPIES:-true}" = true ] || exit 0
+
+# This hook only runs when a git-annex branch was pushed. On a dataset's
+# first push the server's repo isn't initialised yet (git-annex-shell
+# would do it on the first content transfer); do it now, so copies listed
+# in that first push are handled too.
+self=$(git config annex.uuid 2>/dev/null || true)
+if [ -z "$self" ]; then
+    git annex init -q "coo-dataserver (master copy)" >/dev/null 2>&1 || exit 0
+    self=$(git config annex.uuid 2>/dev/null) || exit 0
+fi
+
+uuids() { git cat-file -p "refs/heads/git-annex:$1" 2>/dev/null | awk 'NF {print $1}' | sort -u; }
+for u in $(comm -23 <(uuids uuid.log) <(uuids trust.log)); do
+    [ "$u" = "$self" ] && continue
+    if git annex untrust "$u" >/dev/null 2>&1; then
+        echo "coo-dataserver: copy $u is not counted as a backup (untrusted)"
+    fi
+done
+exit 0

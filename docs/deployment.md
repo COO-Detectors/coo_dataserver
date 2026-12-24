@@ -69,6 +69,7 @@ Put these in `.env` next to `compose.yaml` (or in the environment):
 | `WEB_BIND` / `WEB_PORT` | `127.0.0.1` / `8080` | where rclone's plain-HTTP port is published, for a reverse proxy on the same host. Never publish it beyond the host |
 | `GIT_UID` / `GIT_GID` | `1000` | owner of the files in `data/`, to match a host user |
 | `SHARE_DEFAULT` | `true` | publish datasets on the web side unless a dataset is set otherwise |
+| `UNTRUST_NEW_COPIES` | `true` | mark copies the server hasn't been told to trust as untrusted, so only the server and deliberate full copies count (see the admin guide's "Copies and trust") |
 | `RESYNC_INTERVAL` | `600` | seconds between checks for changes no hook saw; `0` = off |
 | `DROP_UNUSED_INTERVAL` | `86400` | seconds between removals of old file versions from the web copies; `0` = never |
 | `GITOLITE_MANAGE_RC` | `1` | `0` = keep your own edits to `data/git/.gitolite.rc` |

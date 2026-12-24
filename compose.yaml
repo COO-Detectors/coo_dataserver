@@ -19,11 +19,14 @@ services:
       ADMIN_KEY: ${ADMIN_KEY:-}          # only needed on first start
       DOMAIN: ${DOMAIN:-localhost}       # for the "HTTP only" message
       WEB_URL: ${WEB_URL:-}              # e.g. https://NAME:4443 (default https://DOMAIN)
-      SHARE_DEFAULT: "true"
-      RESYNC_INTERVAL: "600"        # catch uploads no hook saw; 0 = off
-      DROP_UNUSED_INTERVAL: "86400" # tidy old content from web copies
-      # GIT_UID: "1000"
-      # GIT_GID: "1000"
+      # Settings below can all be set in .env (see docs/deployment.md).
+      SHARE_DEFAULT: ${SHARE_DEFAULT:-true}
+      UNTRUST_NEW_COPIES: ${UNTRUST_NEW_COPIES:-true}   # only the server and chosen copies count
+      RESYNC_INTERVAL: ${RESYNC_INTERVAL:-600}          # catch uploads no hook saw; 0 = off
+      DROP_UNUSED_INTERVAL: ${DROP_UNUSED_INTERVAL:-86400}  # tidy old content from web copies
+      GITOLITE_MANAGE_RC: ${GITOLITE_MANAGE_RC:-1}
+      GIT_UID: ${GIT_UID:-1000}
+      GIT_GID: ${GIT_GID:-1000}
     volumes:
       # One mount for repos, web copies, host keys and web passwords, so the
       # web copies can share annexed content (reflink/hard link).

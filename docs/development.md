@@ -190,6 +190,17 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   `tdata list` shows "web only";
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for
   owners, nothing greyed when the server is down.
+- `tdata checkout` prints the download size from git-annex's keys before
+  downloading (asks only on a terminal or in the window);
+- trust: the server untrusts the `tdata create` original and a hand-made
+  clone on their first push; `checkout --full-copy daq1` stays semitrusted,
+  is listed in the server's records, and reports new content after `pull`;
+  readers can't make one;
+- append-only: an owner's `git annex drop --from origin --force` fails and
+  the content stays; a forced push is denied; `D` isn't available.
+
+Not covered: the window's download question (the GUI check only reads
+button states). Full copies are command-line only.
 
 Tested by hand on **Windows 11** (Git for Windows, git-annex 10.20261026,
 Python 3.13 in a conda environment): create, checkout, update, pull, get,

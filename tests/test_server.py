@@ -214,6 +214,20 @@ class Server:
         return self.exec("git", "-C", f"/data/git/repositories/{repo}.git",
                          *args).stdout
 
+    def trust(self, repo):
+        """{uuid: level} from the server's trust.log: 0 = untrusted,
+        ? = semitrusted, 1 = trusted, X = dead (latest entry wins)."""
+        p = self.exec("git", "-C", f"/data/git/repositories/{repo}.git",
+                      "show", "git-annex:trust.log", check=False)
+        latest = {}
+        for line in p.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2].startswith("timestamp="):
+                ts = float(parts[2][10:].rstrip("s"))
+                if parts[0] not in latest or ts >= latest[parts[0]][0]:
+                    latest[parts[0]] = (ts, parts[1])
+        return {u: lvl for u, (_, lvl) in latest.items()}
+
     # -- web side --
 
     def web(self, path, auth=(None, None), method="GET", direct=False):
@@ -345,6 +359,10 @@ class ServerTest(unittest.TestCase):
         uuids = S.server_git("run7", "show", "git-annex:uuid.log")
         self.assertIn("alice's original copy", uuids)
         self.assertNotIn(socket.gethostname() + ":", uuids)
+        # only the server counts: the original was untrusted by the server
+        orig = S.users["alice"].git("config", "annex.uuid",
+                                    cwd=S.users["alice"].path("run7")).stdout.strip()
+        self.assertEqual(S.trust("run7").get(orig), "0")
         self.assertIn("* -text", alice.path("run7", ".gitattributes").read_text())
 
     def test_08_checkout_is_private_and_untrusted(self):
@@ -482,8 +500,13 @@ class ServerTest(unittest.TestCase):
         alice.git("annex", "copy", "-q", "--to", "origin", "old.bin", cwd=d)
         self.assertEqual(S.server_git("Old_Run_1", "symbolic-ref", "HEAD")
                          .strip(), "refs/heads/main")       # dangling
+        mine = alice.git("config", "annex.uuid", cwd=d).stdout.strip()
+        self.assertEqual(S.trust("Old_Run_1").get(mine), "0")  # pushed once, untrusted
         self.assertRegex(bob.tdata("list").stdout, r"read only\s+Old_Run_1")
-        bob.tdata("checkout", "Old_Run_1")
+        out = bob.tdata("checkout", "Old_Run_1").stdout
+        # size from git-annex's keys, before any download (no question:
+        # stdin isn't a terminal here)
+        self.assertIn("this checkout downloads 100.0 kB in 1 file", out)
         self.assertEqual(bob.path("Old_Run_1", "old.bin").read_bytes(), data)
         got = wait_for(lambda: (lambda r: r[1] if r[0] == 200 else None)(
             S.web("/Old_Run_1/old.bin")), 60, "old.bin on the web")
@@ -566,6 +589,54 @@ tk.Tk.mainloop = probe
 from tdata.gui import main
 main()
 '''
+
+
+class TrustTest(unittest.TestCase):
+    """Run after ServerTest (alphabetical): full copies and the append-only
+    server, on the run7 dataset ServerTest made."""
+
+    def test_19_full_copy_counts_and_reports_back(self):
+        alice, bob = S.users["alice"], S.users["bob"]
+        out = alice.tdata("checkout", "run7", "daq", "--full-copy", "daq1").stdout
+        self.assertIn("counts as a backup", out)
+        d = alice.path("daq")
+        uuid = alice.git("config", "annex.uuid", cwd=d).stdout.strip()
+        self.assertIn("daq1 (full copy)", S.server_git("run7", "show", "git-annex:uuid.log"))
+        self.assertEqual(S.trust("run7").get(uuid), "?")   # left counted
+        key = alice.git("annex", "lookupkey", "big.bin", cwd=d).stdout.strip()
+        self.assertIn("daq1", S.server_git("run7", "annex", "whereis", f"--key={key}"))
+        self.assertIn("full copy, counted", alice.tdata("-C", "daq", "status").stdout)
+        # new data reaches the full copy with 'pull', and the server learns it
+        o = alice.path("run7")
+        (o / "new.bin").write_bytes(os.urandom(120_000))
+        alice.tdata("-C", "run7", "update", "-m", "new")
+        alice.tdata("-C", "daq", "pull")
+        self.assertEqual(sha(d / "new.bin"), sha(o / "new.bin"))
+        key = alice.git("annex", "lookupkey", "new.bin", cwd=d).stdout.strip()
+        self.assertIn("daq1", S.server_git("run7", "annex", "whereis", f"--key={key}"))
+        # readers can't make one (it has to report back)
+        p = bob.tdata("checkout", "run7", "bobdaq", "--full-copy", "x", check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("needs write access", p.stdout)
+        self.assertFalse(bob.path("bobdaq").exists())
+
+    def test_20_server_is_append_only(self):
+        alice = S.users["alice"]             # owns run7
+        d = alice.path("run7")
+        key = alice.git("annex", "lookupkey", "big.bin", cwd=d).stdout.strip()
+        p = alice.git("annex", "drop", "--from", "origin", "--force", "big.bin",
+                      cwd=d, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        S.server_git("run7", "annex", "contentlocation", key)   # still there
+        # history can't be rewound, even by the owner
+        p = alice.git("push", "--force", "origin", "main~1:main", cwd=d, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("DENIED", p.stdout)
+        # and gitolite's D (delete a repo) isn't available
+        p = alice.ssh("D", "unlock", "run7", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertTrue(S.exec("test", "-d", "/data/git/repositories/run7.git",
+                               check=False).returncode == 0)
 
 
 if __name__ == "__main__":

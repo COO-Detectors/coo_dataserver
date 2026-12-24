@@ -1,4 +1,10 @@
 #!/bin/sh
-# gitolite common hook: a push updated refs -> refresh the HTTP checkout.
-cat >/dev/null
+# gitolite common hook, after every push:
+# - if the git-annex branch changed, untrust copies that just appeared
+#   with no trust setting (annex-untrust-new);
+# - refresh the HTTP checkout.
+refs=$(cat)
+case $refs in
+    *" refs/heads/git-annex"*) /usr/local/bin/annex-untrust-new ;;
+esac
 exec /usr/local/bin/annex-checkout hook
