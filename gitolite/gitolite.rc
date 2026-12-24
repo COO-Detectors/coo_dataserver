@@ -53,6 +53,7 @@
         'sskm',     # users: add/replace their own extra keys over ssh
         'htpasswd', # users: set their own web password over ssh
         'web-only', # list HTTP-only folders (used by 'tdata list')
+        'roles',    # admins: who may create datasets / push to all of them
     ],
 );
 

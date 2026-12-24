@@ -211,13 +211,48 @@ class Tdata:
             args += ["-p", str(u.port)]
         return args + [f"{u.username or 'git'}@{u.hostname}", *command]
 
-    def whoami(self):
-        """Your user name on the server (also your web login)."""
+    def rights(self):
+        """What the server lets you do, from gitolite's 'info' command.
+
+        Returns (user, can_create, {dataset: "R" or "RW"}).
+        """
         text = self.r.run(self._ssh("info"), capture=True, quiet=True)
         m = re.search(r"^hello (\S+),", text, re.M)
         if not m:
             raise TdataError("could not read your user name from the server")
-        return m.group(1)
+        can_create, repos = False, {}
+        for line in text.splitlines():
+            if "\t" not in line:
+                continue
+            perm, name = line.split("\t", 1)
+            letters = perm.split()
+            if "C" in letters:          # a pattern you may create under
+                can_create = True
+            elif ("R" in letters and name != "gitolite-admin"
+                  and re.fullmatch(r"[0-9a-zA-Z][-0-9a-zA-Z._@/+]*", name)):
+                # (skips wildcard patterns, which aren't real datasets)
+                repos[name] = "RW" if "W" in letters else "R"
+        return m.group(1), can_create, repos
+
+    def whoami(self):
+        """Your user name on the server (also your web login)."""
+        return self.rights()[0]
+
+    @staticmethod
+    def _repo_name(url):
+        """Dataset path on the server from a remote URL."""
+        if "://" in url:
+            path = urlsplit(url).path
+        else:                           # scp style: git@host:name
+            path = url.split(":", 1)[-1]
+        path = path.strip("/")
+        return path[:-4] if path.endswith(".git") else path
+
+    def _access(self, d):
+        """'R' or 'RW' for the dataset in folder d (None if not listed)."""
+        name = self._repo_name(self.r.config("remote.origin.url", cwd=d) or "")
+        user, _, repos = self.rights()
+        return user, name, repos.get(name)
 
     def web_password(self, password):
         """Set your password for the web (HTTPS/WebDAV) side."""
@@ -230,16 +265,14 @@ class Tdata:
         return user
 
     def list(self):
-        text = self.r.run(self._ssh("info"), capture=True)
-        names = []
-        for line in text.splitlines():
-            m = re.match(r"^\s*(R?\s*W?)\s+(\S+)$", line)
-            if m and "R" in m.group(1) and m.group(2) != "gitolite-admin":
-                names.append((m.group(1).replace(" ", ""), m.group(2)))
-        for perm, name in names:
+        user, can_create, repos = self.rights()
+        self.r.out(f"you are '{user}'"
+                   + ("; you can create datasets" if can_create else ""))
+        names = sorted(repos.items())
+        for name, perm in names:
             p = self.prefix()
             shown = name[len(p):] if p and name.startswith(p) else name
-            self.r.out(f"  {'read/write' if 'W' in perm else 'read     '}  {shown}")
+            self.r.out(f"  {'read/write' if 'W' in perm else 'read only':<10}  {shown}")
         if not names:
             self.r.out("  (no datasets you can read)")
         # Plain folders served over HTTPS only (not datasets). Older servers
@@ -258,8 +291,13 @@ class Tdata:
         d = Path(folder or Path(name).name).resolve()
         if (d / ".git").exists():
             raise TdataError(f"{d} is already a git repository")
-        d.mkdir(parents=True, exist_ok=True)
         self.check_identity()
+        user, can_create, _ = self.rights()
+        if not can_create:
+            raise TdataError(
+                f"'{user}' may not create datasets; ask an admin to run "
+                f"'ssh git@SERVER roles add {user} creators'")
+        d.mkdir(parents=True, exist_ok=True)
         self.r.out(f"creating dataset {name} from {d}")
         self.r.git("init", "-q", cwd=d)
         self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
@@ -288,7 +326,12 @@ class Tdata:
         if d.exists() and any(d.iterdir()):
             raise TdataError(f"{d} exists and is not empty")
         self.r.git("clone", url, str(d))
+        # A checkout is a throwaway working copy: keep it out of the
+        # server's records (annex.private) and never count it as a backup
+        # (untrusted), so nobody relies on a laptop copy of the data.
+        self.r.git("config", "annex.private", "true", cwd=d)
         self.r.annex("init", "-q", cwd=d)
+        self.r.annex("untrust", "here", cwd=d, capture=True, quiet=True)
         # What 'pull' downloads from now on: everything, or only files
         # whose content is already here.
         self.r.annex("wanted", ".", "anything" if data else "present", cwd=d)
@@ -313,6 +356,12 @@ class Tdata:
     def update(self, folder=None, message=None):
         d = self.dataset_dir(folder)
         self.check_identity(cwd=d)
+        user, name, access = self._access(d)
+        if access != "RW":
+            raise TdataError(
+                f"'{user}' can only read {name}; to send updates, ask an "
+                f"admin to make you an uploader, or the dataset's owner to "
+                f"run 'ssh git@SERVER perms {name} + WRITERS {user}'")
         self._commit_all(d, message or "Update data")
         self._send(d)
         self.r.out("done: your changes are on the server")
@@ -331,6 +380,14 @@ class Tdata:
         origin = self.r.config("remote.origin.url", cwd=d)
         self.r.out(f"dataset folder: {d}")
         self.r.out(f"server:         {origin}")
+        try:
+            user, _, access = self._access(d)
+            self.r.out(f"your access:    "
+                       + {"RW": "read/write", "R": "read only"}.get(
+                           access, "none (or the server is unreachable)")
+                       + f" (as '{user}')")
+        except TdataError as e:
+            self.r.out(f"your access:    unknown ({e})")
         changes = self.r.git("status", "--short", cwd=d, capture=True,
                              quiet=True)
         missing = self.r.annex("find", "--not", "--in=here", cwd=d,

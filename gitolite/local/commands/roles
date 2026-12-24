@@ -1,0 +1,90 @@
+#!/bin/bash
+# gitolite command: dataset roles.
+#   ssh git@HOST roles [list]            show who has each role (anyone)
+#   ssh git@HOST roles add USER ROLE     give USER a role (admins only)
+#   ssh git@HOST roles del USER ROLE     take it away (admins only)
+# ROLE is 'creators' (may create datasets) or 'uploaders' (may push to
+# every dataset).
+#
+# The roles are ordinary gitolite groups in conf/roles.conf of the admin
+# repo (included by gitolite.conf). Like ukm, this command clones the admin
+# repo, edits that file, commits, and pushes back with 'gitolite push'.
+set -euo pipefail
+
+ROLES="creators uploaders"
+
+die() { echo "FATAL: roles: $*" >&2; exit 1; }
+usage() { sed -n '3,8s/^# \{0,1\}//p' "$0" >&2; exit 1; }
+
+[ -n "${GL_USER:-}" ] || die "run this over ssh"
+base=${GL_REPO_BASE:-$HOME/repositories}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git clone -q "$base/gitolite-admin.git" "$tmp/admin" 2>/dev/null ||
+    die "cannot read the admin repo"
+conf=$tmp/admin/conf/roles.conf
+[ -f "$conf" ] || die "conf/roles.conf is missing"
+
+# Members of a role, one per line (a group may be spread over several lines).
+members() {
+    sed -n "s/^@$1[[:space:]]*=//p" "$conf" | tr -s ' \t' '\n\n' |
+        sed '/^$/d; /^nobody-yet$/d' | sort -u
+}
+
+show() {
+    local r
+    for r in $ROLES; do
+        printf '%-10s %s\n' "$r" "$(members "$r" | tr '\n' ' ')"
+    done
+}
+
+cmd=${1:-list}
+case $cmd in
+    list) show; exit 0 ;;
+    add|del) ;;
+    -h|help|*) usage ;;
+esac
+
+[ $# -eq 3 ] || usage
+user=$2 role=$3
+gitolite access -q gitolite-admin "$GL_USER" W any ||
+    die "only admins can change roles"
+case " $ROLES " in *" $role "*) ;; *) die "unknown role '$role' (use: $ROLES)" ;; esac
+[[ $user =~ ^[a-z0-9][a-z0-9.-]*$ && $user != nobody-yet ]] ||
+    die "invalid user name '$user'"
+
+old=$(members "$role")
+if [ "$cmd" = add ]; then
+    new=$(printf '%s\n%s\n' "$old" "$user" | sed '/^$/d' | sort -u)
+else
+    new=$(printf '%s\n' "$old" | grep -vx -- "$user" || true)
+fi
+if [ "$new" = "$old" ]; then
+    echo "no change"
+    show
+    exit 0
+fi
+
+# Rewrite: keep the comment header, then one line per role. A role with no
+# members keeps a placeholder name so the group stays defined.
+{
+    grep '^#' "$conf" || true
+    for r in $ROLES; do
+        if [ "$r" = "$role" ]; then m=$new; else m=$(members "$r"); fi
+        m=$(printf '%s\n' "$m" | sed '/^$/d' | tr '\n' ' ')
+        printf '@%-10s =   %s\n' "$r" "${m:-nobody-yet}"
+    done
+} > "$conf.new"
+mv "$conf.new" "$conf"
+
+git -C "$tmp/admin" commit -q -am "roles: $cmd $user $role (by $GL_USER)"
+( cd "$tmp/admin" && gitolite push -q origin HEAD ) >/dev/null 2>&1 ||
+    die "saving failed (another change at the same moment?); try again"
+
+haskey=false
+for k in "$tmp/admin/keydir/$user.pub" "$tmp/admin/keydir/$user"@*.pub; do
+    [ -e "$k" ] && haskey=true
+done
+$haskey || echo "note: '$user' has no key yet (add one with: ukm add $user)"
+show

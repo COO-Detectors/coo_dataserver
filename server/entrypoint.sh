@@ -141,8 +141,11 @@ if [ ! -e "$marker" ]; then
     log "installing initial gitolite.conf"
     tmp=$(as_git mktemp -d)
     as_git git clone -q "$GIT_HOME/repositories/gitolite-admin.git" "$tmp/admin"
-    sed "s/@ADMIN@/$name/g" "$SHARE/gitolite.conf" |
-        as_git tee "$tmp/admin/conf/gitolite.conf" >/dev/null
+    for f in gitolite.conf roles.conf; do
+        sed "s/@ADMIN@/$name/g" "$SHARE/$f" |
+            as_git tee "$tmp/admin/conf/$f" >/dev/null
+    done
+    as_git git -C "$tmp/admin" add conf
     as_git git -C "$tmp/admin" commit -q -am "Initial config for coo-dataserver"
     as_git sh -c 'cd "$1" && gitolite push -q origin HEAD' _ "$tmp/admin"
     rm -rf "$tmp" "$GIT_HOME/repositories/testing.git"

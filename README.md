@@ -70,12 +70,15 @@ build arg, default 45). It uses Fedora's `gitolite3`, `git-annex`,
 
 ### Access rules
 
-On first start the server installs [gitolite/gitolite.conf](gitolite/gitolite.conf):
+On first start the server installs [gitolite/gitolite.conf](gitolite/gitolite.conf)
+and [gitolite/roles.conf](gitolite/roles.conf):
 
-- **Any user can create a dataset** by pushing to a new name (`tdata create`
-  does this). The creator owns it and can add collaborators:
-  `ssh -p 2222 git@HOST perms NAME + WRITERS alice`.
-- **Everyone with a key can read every dataset.**
+- **Only `@creators` can create a dataset**, by pushing to a new name
+  (`tdata create` does this). The creator owns it and can add
+  collaborators: `ssh -p 2222 git@HOST perms NAME + WRITERS alice`.
+- **`@uploaders` can push updates to every dataset**, as can each dataset's
+  creator and its `WRITERS`.
+- **Everyone else with a key can only read** (checkout and pull).
 - **Only the admin can touch `gitolite-admin`.** The catch-all dataset rule
   also matches that name, so the config has an explicit deny rule for it.
 
@@ -86,6 +89,22 @@ Per-repo overrides need a line in that config, for example
 Every web request needs a login (see "Web access" below), and every user
 with a web password can read every published dataset, as over ssh. Set
 `httpshare.enabled = false` on a repo to keep it off the web side entirely.
+
+### Roles: who can create and upload
+
+Two gitolite groups, kept in `conf/roles.conf` inside the admin repo. The
+admin (`ADMIN_NAME`) starts in both. Manage them over ssh with the `roles`
+command; it rewrites that file and runs `gitolite push`, like ukm does:
+
+```bash
+ssh -p 2222 git@HOST roles                          # list (anyone)
+ssh -p 2222 git@HOST roles add alice creators       # admins only
+ssh -p 2222 git@HOST roles add carol uploaders
+ssh -p 2222 git@HOST roles del carol uploaders
+```
+
+Users don't need a key yet to be added (the command just notes it). Removing
+a user from `creators` doesn't affect datasets they already own.
 
 ### Managing users and keys
 
@@ -245,6 +264,13 @@ tdata web-password                          # set your password for the web side
 tdata drop big/*.root                       # free space; the server keeps a copy
 ```
 
+- **Checkouts are throwaway copies.** `tdata checkout` marks the copy
+  `annex.private` (the server's git-annex records never mention it) and
+  untrusted (git-annex never counts it as a backup of the data). A dataset
+  made with `tdata create` is the original and stays a normal copy.
+- **Rights are checked up front.** `create` stops with a message if you're
+  not in `creators`, and `update` stops before committing anything if you can
+  only read the dataset. `tdata status` and `tdata list` show your access.
 - Dataset names are used as-is on the server. `tdata config prefix data/`
   would put them all under one folder instead.
 - Files over 64 kB go into git-annex. Smaller files (configs, notes, scripts)
@@ -284,6 +310,13 @@ using git-annex 10.20261208 on the client:
   and a flat key is accepted.
 - `tdata` create → list → checkout → update → pull between two users.
   Non-writers are refused until the owner runs `perms NAME + WRITERS user`.
+- Roles: `roles` lists for anyone and refuses changes from non-admins.
+  `tdata create` is refused until `roles add USER creators`; a reader's
+  `tdata update` is refused before committing, and a raw `git push` is
+  denied by gitolite; an uploader's update reaches the server and another
+  user's `pull` gets it; after `roles del` the uploader is read-only again.
+- Checkouts are `annex.private` and untrusted: the server's `uuid.log`
+  lists only the creator's copy and the server itself.
 - Web side (Caddy with its local CA, rclone 1.76.1): no login or a wrong
   password gets 401. `tdata web-password` stores a bcrypt entry, after
   which the browser listing and downloads work. `.git*` paths return 404
