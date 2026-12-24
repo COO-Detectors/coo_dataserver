@@ -102,8 +102,9 @@ chmod 0644 "$ENV_FILE"
 if [ ! -f "$GIT_HOME/.gitolite.rc" ] || [ "${GITOLITE_MANAGE_RC:-1}" = 1 ]; then
     install -o git -g git -m 0644 "$SHARE/gitolite.rc" "$GIT_HOME/.gitolite.rc"
 fi
-# Repos created by gitolite get HEAD -> master, which is what clients push.
-as_git git config --global init.defaultBranch master
+# Repos created by gitolite get HEAD -> main, which is what tdata pushes.
+# (Repos with another default branch work too: HEAD is per repo.)
+as_git git config --global init.defaultBranch main
 as_git git config --global user.name "coo-dataserver"
 as_git git config --global user.email "git@localhost"
 

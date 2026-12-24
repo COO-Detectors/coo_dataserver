@@ -338,7 +338,9 @@ class ServerTest(unittest.TestCase):
         alice.tdata("create", "run7")
         self.assertIn("read/write  run7", alice.tdata("list").stdout)
         self.assertIn("big.bin", S.server_git("run7", "ls-tree", "-r",
-                                              "--name-only", "master"))
+                                              "--name-only", "main"))
+        self.assertEqual(S.server_git("run7", "symbolic-ref", "HEAD").strip(),
+                         "refs/heads/main")
         # the original's description names the user, not user@host:path
         uuids = S.server_git("run7", "show", "git-annex:uuid.log")
         self.assertIn("alice's original copy", uuids)
@@ -369,7 +371,7 @@ class ServerTest(unittest.TestCase):
                          "Create dataset run7")       # nothing committed
         bob.git("add", "bob.txt", cwd=d)
         bob.git("commit", "-qm", "raw", cwd=d)
-        p = bob.git("push", "origin", "master", cwd=d, check=False)
+        p = bob.git("push", "origin", "main", cwd=d, check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("DENIED", p.stdout)
 
@@ -442,7 +444,7 @@ class ServerTest(unittest.TestCase):
         (d / "late.bin").write_bytes(data)
         alice.git("annex", "add", "late.bin", cwd=d)
         alice.git("commit", "-qm", "late", cwd=d)
-        alice.git("push", "-q", "origin", "master", cwd=d)     # names only
+        alice.git("push", "-q", "origin", "main", cwd=d)       # names only
         alice.git("annex", "copy", "--to", "origin", "late.bin", cwd=d)
         got = wait_for(lambda: (lambda r: r[1] if r[0] == 200 else None)(
             S.web("/run7/late.bin")), 60, "late.bin on the web")
@@ -460,6 +462,32 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("0.0.0.0", ports)
 
     # ---- HTTP-only folders ----
+
+    def test_16c_master_branch_and_underscores(self):
+        """A dataset made outside tdata, as existing ones were: underscores
+        in its name and its data on master while the server's HEAD says
+        main. tdata checkout and the web copy still find the data."""
+        alice, bob = S.users["alice"], S.users["bob"]
+        d = alice.path("Old_Run_1")
+        d.mkdir()
+        data = os.urandom(100_000)
+        (d / "old.bin").write_bytes(data)
+        alice.git("init", "-q", "-b", "master", cwd=d)
+        alice.git("annex", "init", "-q", "old", cwd=d)
+        alice.git("annex", "add", "-q", "old.bin", cwd=d)
+        alice.git("commit", "-qm", "old data", cwd=d)
+        alice.git("remote", "add", "origin",
+                  f"ssh://git@localhost:{S.ssh_port}/Old_Run_1", cwd=d)
+        alice.git("push", "-q", "origin", "master", "git-annex", cwd=d)
+        alice.git("annex", "copy", "-q", "--to", "origin", "old.bin", cwd=d)
+        self.assertEqual(S.server_git("Old_Run_1", "symbolic-ref", "HEAD")
+                         .strip(), "refs/heads/main")       # dangling
+        self.assertRegex(bob.tdata("list").stdout, r"read only\s+Old_Run_1")
+        bob.tdata("checkout", "Old_Run_1")
+        self.assertEqual(bob.path("Old_Run_1", "old.bin").read_bytes(), data)
+        got = wait_for(lambda: (lambda r: r[1] if r[0] == 200 else None)(
+            S.web("/Old_Run_1/old.bin")), 60, "old.bin on the web")
+        self.assertEqual(got, data)
 
     def test_17_http_only_folder(self):
         alice = S.users["alice"]

@@ -16,7 +16,9 @@ from urllib.parse import urlsplit
 # when a dataset is created, so every clone uses the same rule.
 LARGEFILES = "largerthan=64kb"
 DEFAULT_PREFIX = ""   # e.g. "data/" to keep datasets in one folder
-BRANCH = "master"
+# Branch for new datasets. Existing ones may use another name (older
+# datasets use master); checkout follows whatever the server's HEAD names.
+BRANCH = "main"
 
 
 class TdataError(Exception):
@@ -347,6 +349,7 @@ class Tdata:
         if d.exists() and any(d.iterdir()):
             raise TdataError(f"{d} exists and is not empty")
         self.r.git("clone", url, str(d))
+        self._ensure_branch(d)
         # A checkout is a throwaway working copy: keep it out of the
         # server's records (annex.private) and never count it as a backup
         # (untrusted), so nobody relies on a laptop copy of the data.
@@ -360,6 +363,26 @@ class Tdata:
             self.r.annex("get", "--from", "origin", ".", cwd=d)
         self.r.out(f"done: {name} is in {d}")
         return d
+
+    def _ensure_branch(self, d):
+        """Check out a branch if the clone left none.
+
+        git clone follows the server's HEAD; when HEAD names a branch the
+        repository doesn't have (e.g. HEAD is main but the data was pushed
+        as master), it leaves an empty folder. Use main or master instead.
+        """
+        def has(ref):
+            return self.r.git("rev-parse", "-q", "--verify", ref, cwd=d,
+                              capture=True, quiet=True, check=False).strip()
+        if has("HEAD"):
+            return
+        for b in dict.fromkeys((BRANCH, "main", "master")):
+            if has(f"refs/remotes/origin/{b}"):
+                self.r.git("checkout", "-q", "-B", b, "--track",
+                           f"origin/{b}", cwd=d)
+                return
+        raise TdataError("the dataset on the server has no main or master "
+                         "branch; ask its owner or an admin")
 
     def pull(self, folder=None):
         d = self.dataset_dir(folder)

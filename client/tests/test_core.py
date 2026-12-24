@@ -31,6 +31,7 @@ INFO_CREATOR = (
     " R W  \tgitolite-admin\n"
     " R W\trun42\n"
     " R\tbeam/run7\n"
+    " R W\tBeam_Test_2024\n"
 )
 INFO_READER = (
     "hello bob, this is git@abc123 running gitolite3 3.6.15-1.fc45 on git 2.56.1\n"
@@ -44,7 +45,7 @@ class FakeRunner(Runner):
     """Records commands; answers git config, ssh and rev-parse from tables."""
 
     def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
-                 web_only=""):
+                 web_only="", refs=("HEAD",)):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
         self.calls = []
@@ -55,6 +56,7 @@ class FakeRunner(Runner):
         self.cfg.update(config or {})
         self.toplevel = toplevel
         self.web_only = web_only
+        self.refs = set(refs)            # refs 'rev-parse --verify' finds
 
     def _out(self, line):
         self.lines.append(line)
@@ -83,6 +85,8 @@ class FakeRunner(Runner):
             result = value
         elif args[:3] == ["git", "diff", "--cached"]:
             return 1                     # "there are staged changes"
+        elif args[:2] == ["git", "rev-parse"] and "--verify" in args:
+            result = args[-1] if args[-1] in self.refs else ""
         elif args[:2] == ["git", "rev-parse"]:
             result = str(self.toplevel) if self.toplevel else ""
         elif args[0] not in ("git",):       # ssh
@@ -106,7 +110,8 @@ class TestRights(unittest.TestCase):
         self.assertEqual(user, "alice")
         self.assertTrue(can_create)
         # gitolite-admin and the wildcard pattern are not datasets
-        self.assertEqual(repos, {"run42": "RW", "beam/run7": "R"})
+        self.assertEqual(repos, {"run42": "RW", "beam/run7": "R",
+                                 "Beam_Test_2024": "RW"})
 
     def test_reader(self):
         td, _ = make(info=INFO_READER)
@@ -147,8 +152,10 @@ class TestNamesAndUrls(unittest.TestCase):
 
     def test_bad_names(self):
         td, _ = make()
-        for bad in ["", "-x", "a b", "../etc", "x/../y", "gitolite-admin",
-                    "run;rm"]:
+        self.assertEqual(td.repo_path("beam_test_2024"), "beam_test_2024")
+        self.assertEqual(td.repo_path("Run_42"), "Run_42")
+        for bad in ["", "-x", "_x", "a b", "../etc", "x/../y",
+                    "gitolite-admin", "run;rm"]:
             with self.subTest(bad=bad), self.assertRaises(TdataError):
                 td.repo_path(bad)
 
@@ -260,6 +267,10 @@ class TestCreate(WithTools):
         # the original copy is not made private or untrusted
         self.assertEqual(r.ran("git", "config", "annex.private"), -1)
         self.assertEqual(r.ran("git", "annex", "untrust"), -1)
+        # new datasets use main
+        self.assertGreaterEqual(
+            r.ran("git", "symbolic-ref", "HEAD", "refs/heads/main"), 0)
+        self.assertIn("main", r.calls[r.ran("git", "push")][0])
 
     def test_needs_identity(self):
         td, r = make(config={"user.name": None})
@@ -279,6 +290,22 @@ class TestCheckout(WithTools):
         self.assertTrue(0 <= private < init < untrust,
                         "annex.private must be set before 'annex init'")
         self.assertGreaterEqual(r.ran("git", "annex", "get"), 0)
+
+    def test_follows_server_branch(self):
+        td, r = make()                   # clone checked out a branch
+        td.checkout("run42", self.tmp / "run42")
+        self.assertEqual(r.ran("git", "checkout"), -1)
+
+    def test_server_head_names_missing_branch(self):
+        td, r = make(refs=["refs/remotes/origin/master"])
+        td.checkout("run42", self.tmp / "run42")
+        i = r.ran("git", "checkout", "-q", "-B", "master")
+        self.assertTrue(0 <= i < r.ran("git", "annex", "init"))
+
+    def test_no_branch_at_all(self):
+        td, _ = make(refs=[])
+        with self.assertRaises(TdataError):
+            td.checkout("run42", self.tmp / "run42")
 
     def test_no_data(self):
         td, r = make()
