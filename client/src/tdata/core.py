@@ -66,11 +66,12 @@ class Runner:
             proc.stdin.write(input)
             proc.stdin.close()
         lines = []
-        for line in proc.stdout:
-            line = line.rstrip("\r\n")
-            lines.append(line)
-            if not capture and line.strip():
-                self.out("  " + line)
+        with proc.stdout:
+            for line in proc.stdout:
+                line = line.rstrip("\r\n")
+                lines.append(line)
+                if not capture and line.strip():
+                    self.out("  " + line)
         rc = proc.wait()
         if check and rc != 0:
             if capture and not quiet:

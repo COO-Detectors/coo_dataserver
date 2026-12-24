@@ -1,0 +1,395 @@
+"""Unit tests for tdata.core: no server, git-annex or network needed.
+
+Run from the client folder (works the same on Linux, macOS and Windows):
+
+    python -m unittest discover -s tests -v
+
+A fake runner stands in for git, git-annex and ssh: it records every
+command and answers from canned responses.
+"""
+
+import io
+import os
+import shlex
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from tdata import cli, core  # noqa: E402
+from tdata.core import Runner, Tdata, TdataError  # noqa: E402
+
+# What gitolite's 'info' prints (copied from a real server, 3.6.15).
+INFO_CREATOR = (
+    "hello alice, this is git@abc123 running gitolite3 3.6.15-1.fc45 on git 2.56.1\n"
+    "\n"
+    " R   C\t[a-zA-Z0-9].*\n"
+    " R W  \tgitolite-admin\n"
+    " R W\trun42\n"
+    " R\tbeam/run7\n"
+)
+INFO_READER = (
+    "hello bob, this is git@abc123 running gitolite3 3.6.15-1.fc45 on git 2.56.1\n"
+    "\n"
+    " R    \t[a-zA-Z0-9].*\n"
+    " R\trun42\n"
+)
+
+
+class FakeRunner(Runner):
+    """Records commands; answers git config, ssh and rev-parse from tables."""
+
+    def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
+                 web_only=""):
+        super().__init__(out=self._out)
+        self.env = {}                    # don't inherit the tester's ssh setup
+        self.calls = []
+        self.lines = []
+        self.info = info
+        self.cfg = {"tdata.server": "ssh://git@data.example.org:2222",
+                    "user.name": "Alice", "user.email": "alice@example.org"}
+        self.cfg.update(config or {})
+        self.toplevel = toplevel
+        self.web_only = web_only
+
+    def _out(self, line):
+        self.lines.append(line)
+
+    def output(self):
+        return "\n".join(self.lines)
+
+    def ran(self, *prefix):
+        """Index of the first recorded command starting with prefix, or -1."""
+        for i, (args, _) in enumerate(self.calls):
+            if tuple(args[:len(prefix)]) == prefix:
+                return i
+        return -1
+
+    def run(self, args, cwd=None, check=True, capture=False, quiet=False,
+            input=None):
+        args = list(args)
+        self.calls.append((args, input))
+        result = ""
+        if args[:2] == ["git", "config"] and "--get" in args:
+            value = self.cfg.get(args[-1])
+            if value is None:
+                if check:
+                    raise TdataError("config not set")
+                value = ""
+            result = value
+        elif args[:3] == ["git", "diff", "--cached"]:
+            return 1                     # "there are staged changes"
+        elif args[:2] == ["git", "rev-parse"]:
+            result = str(self.toplevel) if self.toplevel else ""
+        elif args[0] not in ("git",):       # ssh
+            command = args[-1]
+            if command == "info":
+                result = self.info
+            elif command == "web-only":
+                result = self.web_only
+        return result if capture else 0
+
+
+def make(**kw):
+    r = FakeRunner(**kw)
+    return Tdata(r), r
+
+
+class TestRights(unittest.TestCase):
+    def test_creator(self):
+        td, _ = make()
+        user, can_create, repos = td.rights()
+        self.assertEqual(user, "alice")
+        self.assertTrue(can_create)
+        # gitolite-admin and the wildcard pattern are not datasets
+        self.assertEqual(repos, {"run42": "RW", "beam/run7": "R"})
+
+    def test_reader(self):
+        td, _ = make(info=INFO_READER)
+        user, can_create, repos = td.rights()
+        self.assertEqual(user, "bob")
+        self.assertFalse(can_create)
+        self.assertEqual(repos, {"run42": "R"})
+
+    def test_garbage_from_server(self):
+        td, _ = make(info="Permission denied\n")
+        with self.assertRaises(TdataError):
+            td.whoami()
+
+    def test_whoami(self):
+        self.assertEqual(make()[0].whoami(), "alice")
+
+
+class TestNamesAndUrls(unittest.TestCase):
+    def test_repo_name_from_url(self):
+        n = Tdata._repo_name
+        self.assertEqual(n("ssh://git@host:2222/run42"), "run42")
+        self.assertEqual(n("ssh://git@host/beam/run7.git"), "beam/run7")
+        self.assertEqual(n("git@host:run42"), "run42")
+        self.assertEqual(n("git@host:beam/run7.git"), "beam/run7")
+
+    def test_url_ssh(self):
+        td, _ = make()
+        self.assertEqual(td.url("run42"), "ssh://git@data.example.org:2222/run42")
+
+    def test_url_scp_style(self):
+        td, _ = make(config={"tdata.server": "git@data.example.org:"})
+        self.assertEqual(td.url("run42"), "git@data.example.org:run42")
+
+    def test_prefix(self):
+        td, _ = make(config={"tdata.prefix": "data/"})
+        self.assertEqual(td.repo_path("run42"), "data/run42")
+        self.assertEqual(td.repo_path("data/run42"), "data/run42")
+
+    def test_bad_names(self):
+        td, _ = make()
+        for bad in ["", "-x", "a b", "../etc", "x/../y", "gitolite-admin",
+                    "run;rm"]:
+            with self.subTest(bad=bad), self.assertRaises(TdataError):
+                td.repo_path(bad)
+
+    def test_no_server_configured(self):
+        td, r = make()
+        del r.cfg["tdata.server"]
+        with self.assertRaises(TdataError) as e:
+            td.url("run42")
+        self.assertIn("tdata config server", str(e.exception))
+
+    def test_set_server(self):
+        td, r = make()
+        td.set_server("ssh://git@host:2222/")
+        self.assertEqual(r.calls[-1][0][-1], "ssh://git@host:2222")
+        td.set_server("git@host:")
+        for bad in ["host", "http://host", "git@ho st"]:
+            with self.subTest(bad=bad), self.assertRaises(TdataError):
+                td.set_server(bad)
+
+
+class TestSsh(unittest.TestCase):
+    def test_argv(self):
+        td, _ = make()
+        self.assertEqual(td._ssh("info"),
+                         ["ssh", "-p", "2222", "git@data.example.org", "info"])
+
+    def test_uses_git_ssh_command(self):
+        td, r = make()
+        r.env["GIT_SSH_COMMAND"] = "ssh -i /keys/id -o BatchMode=yes"
+        argv = td._ssh("htpasswd")
+        self.assertEqual(argv[:5], ["ssh", "-i", "/keys/id", "-o", "BatchMode=yes"])
+        self.assertEqual(argv[-1], "htpasswd")
+
+    def test_runner_tells_annex_to_use_git_ssh(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            r = Runner(batch=True)
+        self.assertEqual(r.env["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+        self.assertEqual(r.env["GIT_ANNEX_USE_GIT_SSH"], "1")
+        with mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "myssh"}, clear=True):
+            r = Runner(batch=True)
+        self.assertEqual(r.env["GIT_SSH_COMMAND"], "myssh")
+
+
+class TestWebPassword(unittest.TestCase):
+    def test_too_short(self):
+        td, r = make()
+        for bad in ["", "short", "two\nlines-long"]:
+            with self.subTest(bad=bad), self.assertRaises(TdataError):
+                td.web_password(bad)
+        self.assertEqual(r.ran("ssh"), -1)
+
+    def test_sends_on_stdin(self):
+        td, r = make()
+        self.assertEqual(td.web_password("correct-horse-42"), "alice")
+        sent = [inp for args, inp in r.calls if args[-1] == "htpasswd"]
+        # on stdin, never on the command line
+        self.assertEqual(sent, ["correct-horse-42\n"])
+        self.assertFalse(any("correct-horse" in " ".join(a) for a, _ in r.calls))
+
+
+class TestList(unittest.TestCase):
+    def test_output(self):
+        td, r = make(web_only="photos\thttps://data.example.org/photos/\n")
+        td.list()
+        out = r.output()
+        self.assertIn("you can create datasets", out)
+        self.assertRegex(out, r"read/write\s+run42")
+        self.assertRegex(out, r"read only\s+beam/run7")
+        self.assertRegex(out, r"web only\s+photos")
+        self.assertNotIn("gitolite-admin", out)
+        self.assertNotIn("[a-zA-Z0-9]", out)
+
+
+class WithTools(unittest.TestCase):
+    """Base: pretend git exists, run in a temporary folder."""
+
+    def setUp(self):
+        p = mock.patch.object(core.shutil, "which", return_value="/usr/bin/git")
+        p.start()
+        self.addCleanup(p.stop)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+
+
+class TestCreate(WithTools):
+    def test_refused_without_creator_role(self):
+        td, r = make(info=INFO_READER)
+        target = self.tmp / "new"
+        with self.assertRaises(TdataError) as e:
+            td.create("new", target)
+        self.assertIn("roles add bob creators", str(e.exception))
+        self.assertFalse(target.exists())             # nothing touched
+        self.assertEqual(r.ran("git", "init"), -1)
+
+    def test_creator_pushes_and_stays_a_normal_copy(self):
+        td, r = make()
+        target = self.tmp / "new"
+        target.mkdir()
+        (target / "a.txt").write_text("x")
+        td.create("new", target, "msg")
+        self.assertGreaterEqual(r.ran("git", "init"), 0)
+        self.assertGreaterEqual(r.ran("git", "push"), 0)
+        self.assertTrue((target / ".gitattributes").exists())
+        # the original copy is not made private or untrusted
+        self.assertEqual(r.ran("git", "config", "annex.private"), -1)
+        self.assertEqual(r.ran("git", "annex", "untrust"), -1)
+
+    def test_needs_identity(self):
+        td, r = make(config={"user.name": None})
+        del r.cfg["user.name"]
+        with self.assertRaises(TdataError) as e:
+            td.create("new", self.tmp / "new")
+        self.assertIn("user.name", str(e.exception))
+
+
+class TestCheckout(WithTools):
+    def test_private_and_untrusted(self):
+        td, r = make()
+        td.checkout("run42", self.tmp / "run42")
+        private = r.ran("git", "config", "annex.private", "true")
+        init = r.ran("git", "annex", "init")
+        untrust = r.ran("git", "annex", "untrust", "here")
+        self.assertTrue(0 <= private < init < untrust,
+                        "annex.private must be set before 'annex init'")
+        self.assertGreaterEqual(r.ran("git", "annex", "get"), 0)
+
+    def test_no_data(self):
+        td, r = make()
+        td.checkout("run42", self.tmp / "run42", data=False)
+        self.assertGreaterEqual(r.ran("git", "annex", "wanted", ".", "present"), 0)
+        self.assertEqual(r.ran("git", "annex", "get"), -1)
+
+    def test_refuses_non_empty_folder(self):
+        td, _ = make()
+        d = self.tmp / "busy"
+        d.mkdir()
+        (d / "f").write_text("x")
+        with self.assertRaises(TdataError):
+            td.checkout("run42", d)
+
+
+class TestUpdate(WithTools):
+    def dataset(self, info, url="ssh://git@data.example.org:2222/run42"):
+        td, r = make(info=info, toplevel=self.tmp,
+                     config={"annex.uuid": "u-1", "remote.origin.url": url})
+        return td, r
+
+    def test_reader_refused_before_commit(self):
+        td, r = self.dataset(INFO_READER)
+        with self.assertRaises(TdataError) as e:
+            td.update(self.tmp)
+        self.assertIn("can only read run42", str(e.exception))
+        self.assertIn("perms run42 + WRITERS bob", str(e.exception))
+        self.assertEqual(r.ran("git", "annex", "add"), -1)
+        self.assertEqual(r.ran("git", "commit"), -1)
+
+    def test_writer_sends(self):
+        td, r = self.dataset(INFO_CREATOR)
+        td.update(self.tmp, "m")
+        copy = r.ran("git", "annex", "copy", "--to", "origin")
+        sync = r.ran("git", "annex", "sync")
+        self.assertTrue(0 <= copy < sync, "content must go before the push")
+
+    def test_not_a_dataset(self):
+        td, _ = make()
+        with self.assertRaises(TdataError):
+            td.update(self.tmp)
+
+    def test_rights_for(self):
+        td, _ = self.dataset(INFO_CREATOR)
+        self.assertEqual(td.rights_for(self.tmp), ("alice", True, "RW"))
+        td, _ = self.dataset(INFO_READER)
+        self.assertEqual(td.rights_for(self.tmp), ("bob", False, "R"))
+        td, _ = self.dataset(INFO_READER, url="ssh://git@x/secret")
+        self.assertEqual(td.rights_for(self.tmp)[2], "")
+        td, _ = make()
+        self.assertIsNone(td.rights_for(self.tmp)[2])
+
+    def test_status_shows_access(self):
+        td, r = self.dataset(INFO_READER)
+        td.status(self.tmp)
+        self.assertIn("read only (as 'bob')", r.output())
+
+
+class TestRunner(unittest.TestCase):
+    """The real runner, with Python itself as the command (any OS)."""
+
+    def py(self, code):
+        return [sys.executable, "-c", code]
+
+    def test_capture_and_stdin(self):
+        r = Runner(out=lambda line: None)
+        out = r.run(self.py("import sys; print(sys.stdin.read().upper())"),
+                    capture=True, quiet=True, input="hello\n")
+        self.assertEqual(out.strip(), "HELLO")
+
+    def test_failure_raises(self):
+        lines = []
+        r = Runner(out=lines.append)
+        with self.assertRaises(TdataError):
+            r.run(self.py("import sys; print('boom'); sys.exit(3)"))
+        self.assertIn("  boom", lines)
+        self.assertEqual(r.run(self.py("import sys; sys.exit(3)"),
+                               check=False, quiet=True), 3)
+
+    def test_missing_program(self):
+        with self.assertRaises(TdataError) as e:
+            Runner(out=lambda line: None).run(["no-such-program-xyz"])
+        self.assertIn("not installed", str(e.exception))
+
+
+class TestCli(unittest.TestCase):
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                rc = cli.main(list(argv))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_version(self):
+        rc, out, _ = self.run_cli("--version")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), cli.__version__)
+
+    def test_error_goes_to_stderr(self):
+        with mock.patch.object(cli, "Tdata") as T:
+            T.return_value.list.side_effect = TdataError("no server")
+            rc, _, err = self.run_cli("list")
+        self.assertEqual(rc, 1)
+        self.assertIn("tdata: no server", err)
+
+    def test_web_password_mismatch(self):
+        with mock.patch.object(cli, "Tdata"), \
+                mock.patch.object(cli.getpass, "getpass",
+                                  side_effect=["one-password", "other-password"]):
+            rc, _, err = self.run_cli("web-password")
+        self.assertEqual(rc, 1)
+        self.assertIn("do not match", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

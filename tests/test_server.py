@@ -1,0 +1,504 @@
+"""End-to-end test of the server image, compose file and tdata client.
+
+Needs podman (with 'podman compose' or podman-compose), git, git-annex and
+ssh-keygen on this machine; skipped otherwise. From the repo root:
+
+    python3 -m unittest discover -s tests -v
+
+It builds the image as localhost/coo-dataserver:test, copies compose.yaml
+into a temporary folder, starts all three services on free ports with
+throwaway keys, runs the checks in order, then removes everything.
+
+Settings (environment):
+    COO_TEST_SKIP_BUILD=1   use the existing localhost/coo-dataserver:test
+    COO_TEST_KEEP=1         leave containers and data for a look afterwards
+    COO_COMPOSE="..."       compose command (default: podman-compose,
+                            falling back to podman compose)
+
+The tests share one server and run in name order (test_01, test_02, ...):
+later ones build on earlier ones, like a real user session would.
+"""
+
+import base64
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+CLIENT_SRC = REPO / "client" / "src"
+IMAGE = "localhost/coo-dataserver:test"
+WEB_PASSWORD = "integration-test-pw-1"
+
+S = None        # the running server (set up once for the module)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run(args, check=True, **kw):
+    kw.setdefault("stdout", subprocess.PIPE)
+    kw.setdefault("stderr", subprocess.STDOUT)
+    kw.setdefault("text", True)
+    p = subprocess.run(args, **kw)
+    if check and p.returncode != 0:
+        raise AssertionError(f"command failed ({p.returncode}): "
+                             f"{' '.join(map(str, args))}\n{p.stdout}")
+    return p
+
+
+def wait_for(fn, timeout=60, what="condition"):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            r = fn()
+            if r:
+                return r
+        except Exception as e:      # keep polling; report the last error
+            last = e
+        time.sleep(1)
+    raise AssertionError(f"timed out waiting for {what}: {last}")
+
+
+def compose_cmd():
+    if os.environ.get("COO_COMPOSE"):
+        return shlex.split(os.environ["COO_COMPOSE"])
+    # podman-compose talks to podman directly; 'podman compose' may hand
+    # off to docker-compose, which needs the podman API socket running.
+    if shutil.which("podman-compose"):
+        return ["podman-compose"]
+    if run(["podman", "compose", "version"], check=False).returncode == 0:
+        return ["podman", "compose"]
+    raise unittest.SkipTest("no 'podman compose' or podman-compose")
+
+
+class User:
+    """A test user: own key, own HOME (git identity, tdata settings)."""
+
+    def __init__(self, server, name):
+        self.s, self.name = server, name
+        self.home = server.tmp / "home" / name
+        self.home.mkdir(parents=True)
+        self.key = server.tmp / "keys" / name
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+             f"{name}-test", "-f", str(self.key)])
+        self.ssh_cmd = [
+            "ssh", "-F", "/dev/null", "-i", str(self.key),
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", f"UserKnownHostsFile={server.tmp / 'known_hosts'}",
+            "-o", "StrictHostKeyChecking=accept-new"]
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("GIT_", "SSH_AUTH_SOCK"))}
+        self.env.update(HOME=str(self.home),
+                        GIT_SSH_COMMAND=" ".join(map(shlex.quote, self.ssh_cmd)),
+                        GIT_ANNEX_USE_GIT_SSH="1",   # as tdata sets it
+                        PYTHONPATH=str(CLIENT_SRC),
+                        XDG_CONFIG_HOME=str(self.home / ".config"))
+        self.git("config", "--global", "user.name", name)
+        self.git("config", "--global", "user.email", f"{name}@test")
+
+    @property
+    def pub(self):
+        return self.key.with_suffix(".pub").read_text()
+
+    def ssh(self, *command, input=None, check=True):
+        return run(self.ssh_cmd + ["-p", str(self.s.ssh_port),
+                                   "git@localhost", *command],
+                   check=check, input=input, env=self.env)
+
+    def git(self, *args, cwd=None, check=True):
+        return run(["git", *args], cwd=cwd or self.home, check=check,
+                   env=self.env)
+
+    def tdata(self, *args, cwd=None, check=True):
+        return run([sys.executable, "-m", "tdata", *args],
+                   cwd=cwd or self.home, check=check, env=self.env)
+
+    def path(self, *parts):
+        return self.home.joinpath(*parts)
+
+
+class Server:
+    def __init__(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="coo-dataserver-test-"))
+        (self.tmp / "keys").mkdir()
+        self.project = "cootest" + self.tmp.name.rsplit("-", 1)[-1].lower()
+        self.ssh_port, self.https_port, self.http_port = (
+            free_port(), free_port(), free_port())
+        self.compose = compose_cmd()
+        self.users = {}
+
+    # -- lifecycle --
+
+    def start(self):
+        if not os.environ.get("COO_TEST_SKIP_BUILD"):
+            run(["podman", "build", "-q", "-t", IMAGE, str(REPO)])
+        # The real compose file, minus 'build:' (the image is built above),
+        # pointed at the test tag.
+        text = (REPO / "compose.yaml").read_text()
+        text = re.sub(r"\n    build:\n(      .*\n)+", "\n", text)
+        text = text.replace("localhost/coo-dataserver:latest", IMAGE)
+        (self.tmp / "compose.yaml").write_text(text)
+        (self.tmp / "server").mkdir()
+        shutil.copy(REPO / "server" / "Caddyfile", self.tmp / "server")
+        for d in ("www", "auth", "caddy"):
+            (self.tmp / "data" / d).mkdir(parents=True)
+
+        self.admin = self.user("admin")
+        self.env = dict(os.environ, ADMIN_NAME="admin", ADMIN_KEY=self.admin.pub,
+                        DOMAIN="localhost", SSH_PORT=str(self.ssh_port),
+                        HTTP_PORT=str(self.http_port),
+                        HTTPS_PORT=str(self.https_port))
+        self.compose_run("up", "-d")
+        wait_for(lambda: self.admin.ssh("info", check=False).returncode == 0,
+                 90, "the gitolite container to accept ssh")
+        wait_for(lambda: self.web("/", auth=None)[0] == 401,
+                 60, "Caddy and rclone to answer")
+
+    def stop(self):
+        if os.environ.get("COO_TEST_KEEP"):
+            print(f"\nkept: {self.tmp} (compose project {self.project})")
+            return
+        self.compose_run("down", check=False)
+        # Files written by the containers belong to mapped user ids.
+        run(["podman", "unshare", "rm", "-rf", str(self.tmp)], check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def compose_run(self, *args, check=True):
+        return run(self.compose + ["-p", self.project, *args], cwd=self.tmp,
+                   env=self.env, check=check)
+
+    def user(self, name):
+        self.users[name] = u = User(self, name)
+        u.tdata("config", "server", f"ssh://git@localhost:{self.ssh_port}")
+        return u
+
+    # -- inside the gitolite container --
+
+    def container(self, service="gitolite"):
+        out = run(["podman", "ps", "-q",
+                   "--filter", f"label=com.docker.compose.project={self.project}",
+                   "--filter", f"label=com.docker.compose.service={service}"]).stdout
+        return out.split()[0]
+
+    def exec(self, *command, check=True):
+        return run(["podman", "exec", "-u", "git", self.container(), *command],
+                   check=check)
+
+    def server_git(self, repo, *args):
+        return self.exec("git", "-C", f"/data/git/repositories/{repo}.git",
+                         *args).stdout
+
+    # -- web side --
+
+    def web(self, path, auth=(None, None), method="GET"):
+        """(status, body bytes, headers) for an HTTPS request to Caddy."""
+        if auth == (None, None):
+            auth = ("alice", WEB_PASSWORD)
+        req = urllib.request.Request(
+            f"https://localhost:{self.https_port}{path}", method=method)
+        if auth:
+            token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
+            req.add_header("Authorization", "Basic " + token)
+        if method == "PROPFIND":
+            req.add_header("Depth", "1")
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE      # Caddy's local CA for "localhost"
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=10) as r:
+                return r.status, r.read(), r.headers
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), e.headers
+
+
+def setUpModule():
+    global S
+    if os.environ.get("COO_SKIP_INTEGRATION"):
+        raise unittest.SkipTest("COO_SKIP_INTEGRATION is set")
+    for tool in ("podman", "git", "ssh", "ssh-keygen"):
+        if not shutil.which(tool):
+            raise unittest.SkipTest(f"{tool} is not installed")
+    if run(["git", "annex", "version"], check=False).returncode != 0:
+        raise unittest.SkipTest("git-annex is not installed")
+    S = Server()
+    try:
+        S.start()
+    except BaseException:
+        S.stop()
+        raise
+
+
+def tearDownModule():
+    if S:
+        S.stop()
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class ServerTest(unittest.TestCase):
+    maxDiff = None
+
+    # ---- users, keys, roles ----
+
+    def test_01_admin_can_log_in(self):
+        self.assertIn("hello admin,", S.admin.ssh("info").stdout)
+
+    def test_02_ukm_adds_users(self):
+        for name in ("alice", "bob", "carol"):
+            u = S.user(name)
+            S.admin.ssh("ukm", "add", name, input=u.pub)
+            self.assertIn(f"hello {name},", u.ssh("info").stdout)
+
+    def test_03_key_names_must_be_flat(self):
+        pub = S.users["carol"].pub
+        for bad in ("team/carol", "carol@lap.top", "Carol_X"):
+            with self.subTest(name=bad):
+                p = S.admin.ssh("ukm", "add", bad, input=pub, check=False)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("is not allowed", p.stdout)
+        p = S.users["alice"].ssh("sskm", "add", "@my_laptop",
+                                 input=pub, check=False)
+        self.assertIn("is not allowed", p.stdout)
+
+    def test_04_only_admin_uses_ukm_and_admin_repo(self):
+        alice = S.users["alice"]
+        self.assertNotEqual(alice.ssh("ukm", "list", check=False).returncode, 0)
+        p = alice.git("ls-remote", f"ssh://git@localhost:{S.ssh_port}/gitolite-admin",
+                      check=False)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_05_create_needs_creator_role(self):
+        alice = S.users["alice"]
+        d = alice.path("run7")
+        d.mkdir()
+        (d / "big.bin").write_bytes(os.urandom(300_000))
+        (d / "notes.txt").write_text("cosmic run 7\n")
+        p = alice.tdata("create", "run7", check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("roles add alice creators", p.stdout)
+        self.assertFalse(d.joinpath(".git").exists())
+
+    def test_06_roles(self):
+        alice = S.users["alice"]
+        self.assertRegex(alice.ssh("roles").stdout, r"creators\s+admin")
+        p = alice.ssh("roles", "add", "alice", "creators", check=False)
+        self.assertIn("only admins can change roles", p.stdout)
+        S.admin.ssh("roles", "add", "alice", "creators")
+        out = S.admin.ssh("roles", "add", "carol", "uploaders").stdout
+        self.assertRegex(out, r"creators\s+admin alice")
+        self.assertRegex(out, r"uploaders\s+admin carol")
+        p = S.admin.ssh("roles", "add", "alice", "wizards", check=False)
+        self.assertIn("unknown role", p.stdout)
+
+    # ---- datasets ----
+
+    def test_07_creator_creates(self):
+        alice = S.users["alice"]
+        alice.tdata("create", "run7")
+        self.assertIn("read/write  run7", alice.tdata("list").stdout)
+        self.assertIn("big.bin", S.server_git("run7", "ls-tree", "-r",
+                                              "--name-only", "master"))
+
+    def test_08_checkout_is_private_and_untrusted(self):
+        bob = S.users["bob"]
+        bob.tdata("checkout", "run7")
+        d = bob.path("run7")
+        self.assertEqual(sha(d / "big.bin"), sha(S.users["alice"].path("run7", "big.bin")))
+        self.assertEqual(bob.git("config", "annex.private", cwd=d).stdout.strip(), "true")
+        self.assertRegex(bob.git("annex", "info", "--fast", "here", cwd=d).stdout,
+                         r"trust:\s+untrusted")
+        uuid = bob.git("config", "annex.uuid", cwd=d).stdout.strip()
+        self.assertNotIn(uuid, S.server_git("run7", "show", "git-annex:uuid.log"))
+        self.assertIn("read only (as 'bob')",
+                      bob.tdata("-C", "run7", "status").stdout)
+
+    def test_09_reader_cannot_update(self):
+        bob = S.users["bob"]
+        d = bob.path("run7")
+        (d / "bob.txt").write_text("not allowed\n")
+        p = bob.tdata("-C", "run7", "update", "-m", "bob", check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("can only read run7", p.stdout)
+        self.assertEqual(bob.git("log", "-1", "--format=%s", cwd=d).stdout.strip(),
+                         "Create dataset run7")       # nothing committed
+        bob.git("add", "bob.txt", cwd=d)
+        bob.git("commit", "-qm", "raw", cwd=d)
+        p = bob.git("push", "origin", "master", cwd=d, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("DENIED", p.stdout)
+
+    def test_10_uploader_updates_and_creator_pulls(self):
+        carol, alice = S.users["carol"], S.users["alice"]
+        carol.tdata("checkout", "run7")
+        d = carol.path("run7")
+        (d / "c.bin").write_bytes(os.urandom(200_000))
+        (d / "carol.txt").write_text("calibration\n")
+        self.assertIn("read/write", carol.tdata("-C", "run7", "status").stdout)
+        carol.tdata("-C", "run7", "update", "-m", "carol")
+        alice.tdata("-C", "run7", "pull")
+        self.assertEqual(sha(alice.path("run7", "c.bin")), sha(d / "c.bin"))
+        self.assertEqual(alice.path("run7", "carol.txt").read_text(), "calibration\n")
+        uuid = carol.git("config", "annex.uuid", cwd=d).stdout.strip()
+        self.assertNotIn(uuid, S.server_git("run7", "show", "git-annex:uuid.log"))
+
+    def test_11_roles_del_revokes_upload(self):
+        carol = S.users["carol"]
+        S.admin.ssh("roles", "del", "carol", "uploaders")
+        carol.path("run7", "carol.txt").write_text("more\n")
+        p = carol.tdata("-C", "run7", "update", check=False)
+        self.assertIn("can only read run7", p.stdout)
+
+    # ---- web side ----
+
+    def test_12_web_needs_login(self):
+        self.assertEqual(S.web("/", auth=None)[0], 401)
+        self.assertEqual(S.web("/", auth=("alice", "wrong-password"))[0], 401)
+        # no password set yet
+        self.assertEqual(S.web("/")[0], 401)
+
+    def test_13_web_password_is_bcrypt(self):
+        S.users["alice"].ssh("htpasswd", input=WEB_PASSWORD + "\n")
+        line = [x for x in S.exec("cat", "/data/auth/htpasswd").stdout.splitlines()
+                if x.startswith("alice:")]
+        self.assertTrue(line and line[0].startswith("alice:$2y$"), line)
+        wait_for(lambda: S.web("/")[0] == 200, 30, "the new password to work")
+
+    def test_14_web_serves_dataset(self):
+        alice = S.users["alice"]
+        status, body, headers = S.web("/")
+        self.assertIn(b"run7", body)
+        self.assertIn("max-age", headers.get("Strict-Transport-Security", ""))
+        want = alice.path("run7", "big.bin").read_bytes()
+        got = wait_for(lambda: (lambda r: r[1] if r[0] == 200 else None)(
+            S.web("/run7/big.bin")), 30, "big.bin on the web")
+        self.assertEqual(got, want)
+
+    def test_15_web_hides_git_and_is_read_only(self):
+        self.assertEqual(S.web("/run7/.git/config")[0], 404)
+        self.assertEqual(S.web("/run7/.gitattributes")[0], 404)
+        status, body, _ = S.web("/run7/", method="PROPFIND")
+        self.assertEqual(status, 207)
+        self.assertIn(b"big.bin", body)
+        self.assertNotIn(b".git", body)
+        # rclone --read-only refuses writes (its status code varies: 403,
+        # 404 or 405); what matters is that nothing changes.
+        self.assertGreaterEqual(S.web("/run7/new.txt", method="PUT")[0], 400)
+        self.assertGreaterEqual(S.web("/run7/big.bin", method="DELETE")[0], 400)
+        self.assertEqual(S.web("/run7/new.txt")[0], 404)
+        self.assertEqual(S.web("/run7/big.bin")[0], 200)
+
+    def test_16_copy_to_without_push_reaches_web(self):
+        """Content sent by plain 'git annex copy --to' (no sync) still
+        appears in the web copy: the post-update-annex hook fires."""
+        alice = S.users["alice"]
+        d = alice.path("run7")
+        data = os.urandom(150_000)
+        (d / "late.bin").write_bytes(data)
+        alice.git("annex", "add", "late.bin", cwd=d)
+        alice.git("commit", "-qm", "late", cwd=d)
+        alice.git("push", "-q", "origin", "master", cwd=d)     # names only
+        alice.git("annex", "copy", "--to", "origin", "late.bin", cwd=d)
+        got = wait_for(lambda: (lambda r: r[1] if r[0] == 200 else None)(
+            S.web("/run7/late.bin")), 60, "late.bin on the web")
+        self.assertEqual(got, data)
+
+    # ---- HTTP-only folders ----
+
+    def test_17_http_only_folder(self):
+        alice = S.users["alice"]
+        S.exec("sh", "-c", "mkdir -p /data/www/photos && "
+                           "echo hi > /data/www/photos/a.txt")
+        p = alice.git("clone", f"ssh://git@localhost:{S.ssh_port}/photos",
+                      check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("served over HTTPS only", p.stdout)
+        self.assertRegex(alice.tdata("list").stdout, r"web only\s+photos")
+        d = alice.path("photos-new")
+        d.mkdir()
+        (d / "x.txt").write_text("x\n")
+        p = alice.tdata("create", "photos", "photos-new", check=False)
+        self.assertIn("served over HTTPS only", p.stdout)
+        # rclone caches directory listings for 15 s (--dir-cache-time)
+        wait_for(lambda: S.web("/photos/a.txt")[1] == b"hi\n", 40,
+                 "photos/a.txt on the web")
+
+    # ---- GUI (needs Xvfb and Tkinter) ----
+
+    def test_18_gui_greys_buttons(self):
+        if not shutil.which("Xvfb"):
+            self.skipTest("Xvfb is not installed")
+        if run([sys.executable, "-c", "import tkinter"], check=False).returncode:
+            self.skipTest("Tkinter is not installed")
+        probe = S.tmp / "guiprobe.py"
+        probe.write_text(GUI_PROBE)
+        xvfb = subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0",
+                                 "1024x768x24"], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+        try:
+            display = ":" + xvfb.stdout.readline().strip()
+
+            def buttons(user, folder):
+                env = dict(S.users[user].env, DISPLAY=display)
+                out = run([sys.executable, str(probe), str(folder)],
+                          env=env).stdout
+                return dict(re.findall(r"^BUTTON (\S+) (\w+)$", out, re.M))
+
+            bob = buttons("bob", S.users["bob"].path("run7"))
+            self.assertEqual((bob["Create"], bob["Update"]), ("GREY", "GREY"))
+            alice = buttons("alice", S.users["alice"].path("run7"))
+            self.assertEqual((alice["Create"], alice["Update"]), ("on", "on"))
+            self.assertEqual(bob["Checkout"], "on")
+        finally:
+            xvfb.terminate()
+            xvfb.wait()
+            xvfb.stdout.close()
+
+
+GUI_PROBE = r'''
+# Open tdata's window on FOLDER, wait for the rights check, print button states.
+import sys, tkinter as tk
+from tkinter import ttk
+folder = sys.argv[1]
+real = tk.Tk.mainloop
+def walk(w):
+    yield w
+    for c in w.winfo_children():
+        yield from walk(c)
+def probe(self, n=0):
+    for w in walk(self):
+        if isinstance(w, ttk.Entry) and w.get().startswith("/"):
+            w.delete(0, "end"); w.insert(0, folder)
+    def dump():
+        for w in walk(self):
+            if isinstance(w, ttk.Button):
+                print("BUTTON", w.cget("text").rstrip("."),
+                      "GREY" if w.instate(["disabled"]) else "on")
+        self.destroy()
+    self.after(8000, dump)
+    real(self)
+tk.Tk.mainloop = probe
+from tdata.gui import main
+main()
+'''
+
+
+if __name__ == "__main__":
+    unittest.main()

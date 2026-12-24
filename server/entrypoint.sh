@@ -116,8 +116,16 @@ if [ ! -d "$GIT_HOME/repositories/gitolite-admin.git" ]; then
     if [ -z "$key" ] && [ -n "${ADMIN_KEY_FILE:-}" ]; then
         key=$(cat "$ADMIN_KEY_FILE")
     fi
+    # gitolite ignores a key file that isn't exactly one line, which would
+    # lock the admin out; drop CRs and blank lines (a trailing newline from
+    # a .pub file, a Windows paste) and insist on a single key.
+    key=$(printf '%s\n' "$key" | tr -d '\r' | grep -v '^[[:space:]]*$' || true)
     if [ -z "$key" ]; then
         log "first start: set ADMIN_KEY (or ADMIN_KEY_FILE) to the admin's ssh public key"
+        exit 1
+    fi
+    if [ "$(printf '%s\n' "$key" | wc -l)" -ne 1 ]; then
+        log "ADMIN_KEY must be a single ssh public key (one line)"
         exit 1
     fi
     tmp=$(mktemp -d)

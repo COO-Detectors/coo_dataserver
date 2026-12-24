@@ -298,8 +298,36 @@ tdata drop big/*.root                       # free space; the server keeps a cop
   `create`, and `clone`/`init` do it automatically on checkout.
   **This path has not been tested yet.**
 
+## Tests
+
+Both layers use Python's built-in `unittest`, so nothing needs installing
+(pytest can run them too).
+
+**Client unit tests** (any OS, no server or git-annex needed, under a
+second). Run these on Windows and macOS machines too:
+
+```bash
+python3 -m unittest discover -s client/tests -v
+```
+
+**Server integration test** (Linux with podman, podman-compose, git,
+git-annex and ssh; about 2 minutes with a cached image). It builds
+`localhost/coo-dataserver:test`, starts the real `compose.yaml` on free
+ports with throwaway keys in a temporary folder, runs the checks below in
+order, and removes everything. It skips itself where those tools are
+missing.
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+`COO_TEST_SKIP_BUILD=1` reuses the last test image, and `COO_TEST_KEEP=1`
+leaves the containers and data in place for inspection. The GUI check
+needs Xvfb and Tkinter and is skipped without them.
+
 ## Status
 
+`tests/test_server.py` repeats most of the checks below automatically.
 Tested end to end on Fedora 45 images with rootless podman (SELinux on),
 using git-annex 10.20261208 on the client:
 
