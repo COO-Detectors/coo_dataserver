@@ -286,6 +286,10 @@ before the git push, so this doesn't happen with it.
 
 ## Client: `tdata`
 
+For users, see the [user guide](docs/user-guide.md) (install, accounts,
+everyday use, web access, troubleshooting). This section is the technical
+summary.
+
 Needs Python 3.13+, git, and git-annex. Install the package from this repo:
 
 ```bash
@@ -341,7 +345,8 @@ tdata drop big/*.root                       # free space; the server keeps a cop
   into Git's folder. On Windows, git-annex works on an "adjusted unlocked"
   branch because there are no symlinks. `tdata` switches to it after
   `create`, and `clone`/`init` do it automatically on checkout.
-  **This path has not been tested yet.**
+  Tested end to end on Windows 11 (create, checkout, update, pull, get,
+  drop, web download); the GUI window itself is not yet confirmed visible.
 
 ## Tests
 

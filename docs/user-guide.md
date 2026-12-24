@@ -1,0 +1,332 @@
+# COO test data: user guide
+
+<!-- DRAFT. Notes for the editor are in HTML comments like this one; they
+     don't show when the page is rendered. Search for "TODO". -->
+
+This guide is for people who use the COO detector test data: download it,
+keep it up to date, and (if you're allowed) add new data. You don't need to
+know git or git-annex. The `tdata` tool runs them for you.
+
+Server: **coo-nas.caltech.edu**
+- data access (`tdata`, ssh): port **2222**
+- web access (browser, network drive): **https://coo-nas.caltech.edu:4443/**
+
+<!-- TODO: confirm the final ports once the DiskStation is set up. -->
+
+Questions, access requests: **TODO: contact name / email / channel**
+
+---
+
+## 1. How it works, in one minute
+
+- Data is organised in **datasets**, e.g. `run42-cosmics`. Each dataset is
+  a folder of files with a history: every update is kept, so you can always
+  see what changed and get back older versions.
+- The **server keeps the master copy** of every dataset. Your copy (a
+  "checkout") is a working copy for you to read and analyse. It's treated as
+  throwaway: delete it whenever you like, and nobody relies on it as a backup.
+- **Big files** (over 64 kB) are stored specially so they're only downloaded
+  when you need them. Small files (notes, configs, scripts) are kept like
+  normal text files. You don't have to do anything about this; `tdata`
+  handles it.
+- Everyone with an account can **read** every dataset. Only some people can
+  **create** new datasets or **send updates**; ask if you need to (section 4).
+- You can also just **browse and download** files in a web browser, or
+  connect the data as a **read-only network drive**, without installing
+  anything (section 8).
+
+## 2. Install
+
+You need four things: **Python 3.13 or newer**, **git**, **git-annex** and
+the **tdata** tool itself. Pick your system below.
+
+### Windows
+
+1. **Git for Windows**: install from <https://git-scm.com/download/win>
+   with the default options.
+2. **git-annex**: install the Windows version from
+   <https://git-annex.branchable.com/install/Windows/>. It needs Git for
+   Windows to be installed first.
+   <!-- TODO: write down exactly which installer we recommend; on our test
+        machine git-annex ended up in %USERPROFILE%\.local\bin. -->
+3. **Python 3.13**: install from <https://www.python.org/downloads/>. In the
+   installer, tick **"Add python.exe to PATH"**, and keep "tcl/tk and IDLE"
+   ticked (the tdata window needs it).
+4. **tdata**: open PowerShell and run:
+   ```
+   py -m pip install "git+https://github.com/COO-Detectors/coo_dataserver.git#subdirectory=client"
+   ```
+
+Check it worked: `tdata --version` should print a version number. If
+PowerShell says `tdata` is not recognised, pip installed it into a folder
+that isn't on your PATH; pip prints a warning with that folder's name.
+Add it to PATH, or run `py -m tdata` instead of `tdata`.
+
+If you already use conda or mamba, a separate environment works too:
+`mamba create -n tdata -c conda-forge python=3.13`, then run the pip
+command above with that environment's Python.
+
+### macOS
+
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install git git-annex python@3.13 python-tk@3.13 pipx
+pipx install "git+https://github.com/COO-Detectors/coo_dataserver.git#subdirectory=client"
+```
+
+<!-- TODO: not yet tested on a Mac. -->
+
+### Linux
+
+Install `git`, `git-annex` and Python 3.13+ from your distribution
+(Fedora: `sudo dnf install git git-annex python3 python3-tkinter pipx`;
+Debian/Ubuntu: `sudo apt install git git-annex python3 python3-tk pipx`).
+Then:
+
+```bash
+pipx install "git+https://github.com/COO-Detectors/coo_dataserver.git#subdirectory=client"
+```
+
+### Updating tdata later
+
+Run the same install command again with `--upgrade` added after `install`
+(pip), or `pipx upgrade coo-tdata` (pipx).
+
+## 3. Get an account
+
+You log in with an **ssh key**: a pair of files on your computer, one
+private (never share it) and one public (safe to send).
+
+1. Make a key, if you don't have one. In a terminal (PowerShell on
+   Windows):
+   ```
+   ssh-keygen -t ed25519
+   ```
+   Press Enter to accept the file name. Choose a passphrase (recommended).
+2. Send the **public** half, the file ending in **`.pub`**
+   (`~/.ssh/id_ed25519.pub`; on Windows
+   `C:\Users\YOU\.ssh\id_ed25519.pub`), to the data admin, with the user
+   name you'd like (lowercase letters, digits, `-` or `.`, e.g. `jsmith`).
+3. The admin adds you and tells you when it's done.
+
+**A second computer?** Once you have access from one computer, you can add
+the key from another one yourself:
+
+```bash
+# on the computer that already works, with the new computer's .pub file:
+ssh -p 2222 git@coo-nas.caltech.edu sskm add @laptop < laptop.pub
+# then on the new computer:
+ssh -p 2222 git@coo-nas.caltech.edu sskm confirm-add @laptop
+```
+
+The label after `@` is any short name of your choice (lowercase letters,
+digits and `-` only).
+
+## 4. What you're allowed to do
+
+| You are... | You can |
+|---|---|
+| any user | list, check out and pull every dataset; download over the web |
+| a **creator** | also create new datasets (and update the ones you created) |
+| an **uploader** | also send updates to every dataset |
+
+The owner of a dataset can also let you update just that one dataset.
+
+`tdata list` shows what you can do. To become a creator or uploader, ask
+the data admin. `tdata` tells you when you try something you're not
+allowed to, before it changes anything.
+
+## 5. First-time setup
+
+Once, on each computer:
+
+```bash
+git config --global user.name "Your Name"
+git config --global user.email "you@caltech.edu"
+tdata config server ssh://git@coo-nas.caltech.edu:2222
+tdata list
+```
+
+`tdata list` should greet you by your user name and list the datasets.
+The first time, ssh asks whether to trust the server's key; answer `yes`.
+<!-- TODO: publish the server's host key fingerprint here so people can
+     check it. -->
+
+**If your key has a passphrase**, load it into the ssh agent first, so
+`tdata` doesn't have to ask for it again and again (the window can't ask
+at all):
+
+- macOS / Linux: `ssh-add` (once per login).
+- Windows: <!-- TODO: test and write the steps. Windows' own ssh-agent
+  service and Git for Windows' bundled ssh don't share keys by default. -->
+
+## 6. Everyday use: the command line
+
+Work inside a folder of your choice. Replace `run42-cosmics` with a real
+dataset name from `tdata list`.
+
+**Get a dataset** (downloads everything):
+
+```bash
+tdata checkout run42-cosmics
+```
+
+Large dataset, and you only need some files? Get just the names first, then
+the files you want:
+
+```bash
+tdata checkout run42-cosmics --no-data
+cd run42-cosmics
+tdata get calibration/ run-0001.root
+```
+
+**Get the latest changes** (from inside the dataset folder):
+
+```bash
+tdata pull
+```
+
+**See what's going on**: local changes, files not downloaded, and whether
+you can send updates:
+
+```bash
+tdata status
+```
+
+**Free up space**. The server keeps its copy, so you can get it back later
+with `tdata get`:
+
+```bash
+tdata drop big-file.root
+```
+
+**Send your changes** (needs uploader rights, or your own dataset). Add,
+change or delete files in the folder as usual, then:
+
+```bash
+tdata update -m "Add calibration for run 42"
+```
+
+The message says what you changed; everyone sees it in the history.
+
+**Create a new dataset** from a folder of files (needs creator rights):
+
+```bash
+tdata create run43-beamtest ./folder-with-the-files -m "Beam test, 2027-01-10"
+```
+
+Dataset names: letters, digits, `-`, `_`, `.`, and `/` for sub-folders
+(e.g. `beamtest/run43`). Choose carefully; names can't easily be changed.
+<!-- TODO: agree a naming convention? -->
+
+Every command also works from outside the dataset folder with
+`-C FOLDER`, e.g. `tdata -C run42-cosmics pull`.
+
+### Good to know
+
+- **On macOS and Linux, big files are read-only.** That protects the data
+  from accidental changes. To edit one, run `git annex unlock FILE` first;
+  `tdata update` sends the change as usual.
+- **On Windows, files are normal files.** git-annex works a little
+  differently there, but `tdata` takes care of it.
+- **Text files are kept exactly as they are**, byte for byte, on every
+  system. Windows doesn't convert line endings in datasets.
+- **On Windows, each download or upload takes 10 to 30 seconds to get
+  going**, even for small files. That's a known git-annex limitation on
+  Windows, not a problem with your connection.
+- **Your checkout is not a backup.** The server holds the master copy.
+  Don't keep the only copy of new data in a checkout: send it with
+  `tdata update` (or `tdata create`) first.
+
+## 7. Everyday use: the window
+
+Run `tdata-gui` (or `py -m tdata gui` on Windows if `tdata-gui` isn't on
+your PATH). The window has the same actions as the command line:
+
+1. **Server**: filled in from `tdata config server`; change it and press
+   Save if needed.
+2. **Dataset name** and **Folder**: what to work on, and where.
+3. Buttons: **Create**, **Checkout**, **Pull**, **Update**, **Status**,
+   **List**, and **Web password...** (section 8).
+
+Buttons you're not allowed to use are greyed out, with the reason shown
+underneath. Progress and messages appear in the log area. The window can't
+ask for an ssh passphrase, so load your key into the agent first (section
+5).
+
+<!-- TODO: add a screenshot. -->
+
+## 8. Web access: browser and network drive
+
+Everyone with an account can browse and download every dataset at
+**https://coo-nas.caltech.edu:4443/**. It's read-only.
+
+**Set your web password first.** It's separate from your ssh key, and you
+set it yourself:
+
+```bash
+tdata web-password
+```
+
+(or the **Web password...** button in the window). Your web login is your
+user name, which `tdata web-password` shows. Use at least 10 characters.
+Run it again any time to change the password.
+
+Then:
+
+- **Browser**: open the address, log in, click through folders, click a
+  file to download it.
+- **Command line / scripts**:
+  `curl -u YOURNAME -O https://coo-nas.caltech.edu:4443/run42-cosmics/file.root`
+  (asks for the password).
+- **Network drive** (read-only):
+  - macOS Finder: Go > Connect to Server, `https://coo-nas.caltech.edu:4443/`
+  - Linux file managers: `davs://coo-nas.caltech.edu:4443/`
+  - Windows Explorer: Map network drive,
+    `https://coo-nas.caltech.edu:4443/`. Explorer refuses files over about
+    50 MB by default, which rules out many data files. Use
+    [WinSCP](https://winscp.net), [Cyberduck](https://cyberduck.io) or
+    [rclone](https://rclone.org) instead (protocol "WebDAV", with TLS/HTTPS).
+
+The web shows the latest version of each dataset. For older versions, or to
+send updates, use `tdata`.
+
+### Web-only folders
+
+Some data (e.g. photos, plain file dumps) is published on the web only and
+isn't a dataset. `tdata list` shows these as **web only**, with their
+address. `tdata checkout` on one of them tells you to use the web address
+instead.
+
+## 9. When something goes wrong
+
+| Message | What to do |
+|---|---|
+| `Permission denied (publickey)` | The server doesn't know your key, or ssh is using a different one. Check that the admin has added you, and that your key is loaded (`ssh-add -l`). Test with `ssh -p 2222 git@coo-nas.caltech.edu info`. |
+| `no server configured` | Run `tdata config server ssh://git@coo-nas.caltech.edu:2222`. |
+| `tell git who you are first` | Run the two `git config --global` commands in section 5. |
+| `git-annex is not installed` | Install it (section 2), then open a new terminal. |
+| `... may not create datasets` | You're not a creator; ask the admin (section 4). |
+| `... can only read DATASET` | You can't send updates to that dataset; ask the admin or the dataset's owner. Your changes are still in your folder, untouched. |
+| `... is served over HTTPS only` | It's a web-only folder; use the address shown. |
+| `nothing to commit` | `tdata update`/`create` found no changed files. |
+| Web asks for a password again and again | Set or reset it with `tdata web-password`. The login is your tdata user name, not your Caltech login. |
+| The window's buttons are all greyed out while nothing happens | Wait: an action is still running (see the log). |
+
+Still stuck? Send the admin the command you ran and its full output.
+**Never send your private key or your password.**
+
+## 10. Cheat sheet
+
+```bash
+tdata list                               # what's there, what you can do
+tdata checkout NAME [--no-data]          # get a dataset
+tdata pull                               # get the latest changes
+tdata status                             # local changes, missing files, your access
+tdata get FILE...   /   tdata drop FILE...
+tdata update -m "what changed"           # send changes (uploaders)
+tdata create NAME FOLDER -m "what it is" # new dataset (creators)
+tdata web-password                       # set/change your web password
+tdata-gui                                # the window
+```
