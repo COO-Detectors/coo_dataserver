@@ -151,11 +151,12 @@ class Server:
     def start(self):
         if not os.environ.get("COO_TEST_SKIP_BUILD"):
             run(["podman", "build", "-q", "-t", IMAGE, str(REPO)])
-        # The real compose file, minus 'build:' (the image is built above),
-        # pointed at the test tag.
+        # The real compose file, pointed at the image built above instead
+        # of the released one.
         text = (REPO / "compose.yaml").read_text()
-        text = re.sub(r"\n    build:\n(      .*\n)+", "\n", text)
-        text = text.replace("localhost/coo-dataserver:latest", IMAGE)
+        text, n = re.subn(r"image: ghcr\.io/coo-detectors/coo_dataserver:\S+",
+                          f"image: {IMAGE}", text)
+        assert n == 1, "compose.yaml: server image line not found"
         (self.tmp / "compose.yaml").write_text(text)
         (self.tmp / "server").mkdir()
         shutil.copy(REPO / "server" / "Caddyfile", self.tmp / "server")

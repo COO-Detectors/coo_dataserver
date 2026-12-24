@@ -1,0 +1,9 @@
+# Build the server image from this checkout instead of pulling a release:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+# (or podman compose / podman-compose with the same arguments)
+services:
+  gitolite:
+    image: localhost/coo-dataserver:dev
+    build:
+      context: .
+      dockerfile: Containerfile

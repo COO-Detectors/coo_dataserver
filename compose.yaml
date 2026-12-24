@@ -1,5 +1,10 @@
-# podman compose up -d --build   (or: docker compose up -d --build)
+# docker compose up -d          (or: podman compose up -d)
 # Create ./data first:  mkdir -p data/www data/auth
+#
+# The server image comes from GitHub's registry, built for each tagged
+# release (IMAGE_TAG, e.g. 0.2.0; pin it in production). To build it from
+# this checkout instead:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
 #
 # Two ways to serve the web side over HTTPS:
 #  - behind an existing reverse proxy (default; e.g. Synology DSM): rclone
@@ -8,10 +13,7 @@
 #    certificates itself, which needs ports 80/443 reachable from outside.
 services:
   gitolite:
-    build:
-      context: .
-      dockerfile: Containerfile
-    image: localhost/coo-dataserver:latest
+    image: ghcr.io/coo-detectors/coo_dataserver:${IMAGE_TAG:-latest}
     environment:
       ADMIN_NAME: ${ADMIN_NAME:-admin}
       ADMIN_KEY: ${ADMIN_KEY:-}          # only needed on first start

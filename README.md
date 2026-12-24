@@ -23,6 +23,8 @@ client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀─
 | Path | What |
 |---|---|
 | `Containerfile`, `compose.yaml` | server image (fedora-minimal) and the three services |
+| `compose.build.yaml` | override to build the server image locally instead of pulling it |
+| `.github/workflows/` | tests on every push; releases on `v*` tags |
 | `server/` | entrypoint, sshd config, checkout worker (`annex-checkout`), Caddyfile |
 | `gitolite/` | our gitolite additions: rc, initial conf, hooks, triggers, FlatKeys trigger |
 | `client/` | `coo-tdata` Python package |
@@ -33,8 +35,15 @@ client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀─
 mkdir -p data/www data/auth
 export ADMIN_KEY="$(cat ~/.ssh/id_ed25519.pub)"   # first start only
 export WEB_URL=https://data.example.org:4443      # public web address
-podman compose up -d --build                      # or: docker compose up -d --build
+export IMAGE_TAG=0.1.0                            # release to run (default: latest)
+docker compose up -d                              # or: podman compose up -d
 ```
+
+- The server image is pulled from
+  `ghcr.io/coo-detectors/coo_dataserver:IMAGE_TAG`, built by CI for each
+  tagged release (linux/amd64). Pin `IMAGE_TAG` in production and change it
+  on purpose to upgrade. To build from this checkout instead (development):
+  `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 
 - ssh: port 2222 (`SSH_PORT`), for git, git-annex and the admin commands.
 - Web: rclone serves plain HTTP on `127.0.0.1:8080` (`WEB_BIND`,
@@ -214,9 +223,10 @@ btrfs, so the web copies share disk blocks with the repos (reflinks).
    WEB_URL=https://coo-nas.caltech.edu:4443
    SSH_PORT=2222
    ```
-   In Container Manager > Project > Create, choose that folder and the
-   existing `compose.yaml`, and let it build. (Or over ssh as an admin:
-   `sudo docker compose up -d --build`.)
+   and `IMAGE_TAG=0.1.0` (the release to run). In Container Manager >
+   Project > Create, choose that folder and the existing `compose.yaml`;
+   it pulls the images. (Or over ssh as an admin: `sudo docker compose up
+   -d`.) To upgrade, change `IMAGE_TAG` and rebuild the project.
 3. **Reverse proxy:** Control Panel > Login Portal > Advanced > Reverse
    Proxy > Create. Source: HTTPS, host `coo-nas.caltech.edu`, port 4443,
    with HSTS enabled. Destination: HTTP, `localhost`, port 8080. Then in
@@ -347,6 +357,30 @@ tdata drop big/*.root                       # free space; the server keeps a cop
   `create`, and `clone`/`init` do it automatically on checkout.
   Tested end to end on Windows 11 (create, checkout, update, pull, get,
   drop, web download); the GUI window itself is not yet confirmed visible.
+
+## Releases
+
+1. Set the new version in `client/src/tdata/__init__.py` (`__version__ =
+   "0.2.0"`), commit, and push to `main`.
+2. Tag and push the tag:
+   ```bash
+   git tag -a v0.2.0 -m "v0.2.0"
+   git push origin v0.2.0
+   ```
+3. [.github/workflows/release.yml](.github/workflows/release.yml) then:
+   checks the tag matches `__version__`; runs the full test workflow;
+   builds the server image for linux/amd64 and pushes it to
+   `ghcr.io/coo-detectors/coo_dataserver` as `0.2.0`, `0.2` and `latest`
+   (a pre-release tag such as `v0.2.0-rc1` gets only its own tag); and
+   creates a GitHub release with generated notes and the client wheel and
+   sdist attached. Nothing is published if a test fails.
+
+Images are only built for tags, never for ordinary pushes.
+
+**Once, after the first release:** GitHub makes a new package private even
+when the repo is public. In the package's settings on GitHub (the
+organization's Packages tab > `coo_dataserver` > Package settings), set
+visibility to public, so servers can pull without a token.
 
 ## Tests
 
