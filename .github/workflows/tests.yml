@@ -18,9 +18,10 @@ concurrency:
 jobs:
   client:
     # Client unit tests: standard library only, no server or git-annex.
-    # The server only ever runs on Linux; on Windows and macOS only the
-    # client matters. macOS uses the Intel runner (GitHub's arm64 macOS
-    # runners are often short of capacity) with one Python version.
+    # The server only ever runs on Linux; on Windows only the client
+    # matters. No macOS: GitHub's hosted macOS runners (arm64 and Intel)
+    # repeatedly never picked up jobs, which would block releases. Test the
+    # client on a real Mac instead.
     name: client (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -28,9 +29,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.13", "3.14"]
-        include:
-          - os: macos-15-intel
-            python: "3.14"
     steps:
       - uses: actions/checkout@v4
         with:
