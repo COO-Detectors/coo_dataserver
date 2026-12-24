@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -22,5 +22,10 @@ tdata = "tdata.cli:main"
 [project.gui-scripts]
 tdata-gui = "tdata.gui:main"     # no console window on Windows
 
-[tool.setuptools.dynamic]
-version = { attr = "tdata.__version__" }
+# The version comes from git tags (v0.2.0 -> 0.2.0; commits after a tag
+# get e.g. 0.2.1.dev3+g1a2b3c4). The tags live at the repo root, one level
+# up. Written into src/tdata/_version.py when the package is built/installed.
+[tool.setuptools_scm]
+root = ".."
+version_file = "src/tdata/_version.py"
+fallback_version = "0+unknown"

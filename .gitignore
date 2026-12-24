@@ -4,3 +4,4 @@ __pycache__/
 build/
 dist/
 .venv/
+client/src/tdata/_version.py

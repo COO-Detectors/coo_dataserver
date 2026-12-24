@@ -360,15 +360,15 @@ tdata drop big/*.root                       # free space; the server keeps a cop
 
 ## Releases
 
-1. Set the new version in `client/src/tdata/__init__.py` (`__version__ =
-   "0.2.0"`), commit, and push to `main`.
-2. Tag and push the tag:
+Versions come from git tags; there's no version number to edit anywhere.
+
+1. Tag the commit on `main` and push the tag:
    ```bash
    git tag -a v0.2.0 -m "v0.2.0"
    git push origin v0.2.0
    ```
-3. [.github/workflows/release.yml](.github/workflows/release.yml) then:
-   checks the tag matches `__version__`; runs the full test workflow;
+2. [.github/workflows/release.yml](.github/workflows/release.yml) then
+   runs the full test workflow;
    builds the server image for linux/amd64 and pushes it to
    `ghcr.io/coo-detectors/coo_dataserver` as `0.2.0`, `0.2` and `latest`
    (a pre-release tag such as `v0.2.0-rc1` gets only its own tag); and
@@ -376,6 +376,16 @@ tdata drop big/*.root                       # free space; the server keeps a cop
    sdist attached. Nothing is published if a test fails.
 
 Images are only built for tags, never for ordinary pushes.
+
+Where the version shows up:
+- **Client:** `tdata --version` and the window title. The package takes
+  it from the tag with setuptools-scm (`v0.2.0` gives `0.2.0`; later
+  commits give e.g. `0.2.1.dev3+g1a2b3c4`). Installing from a git clone or
+  a GitHub URL needs the tags, which a normal clone has.
+- **Server image:** its tags, the `org.opencontainers.image.version`
+  label, and the first line of the container log
+  (`entrypoint: coo-dataserver 0.2.0`). Local builds say `dev` unless you
+  pass `VERSION=$(git describe --tags --always --dirty)`.
 
 **Once, after the first release:** GitHub makes a new package private even
 when the repo is public. In the package's settings on GitHub (the

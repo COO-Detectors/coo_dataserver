@@ -7,7 +7,9 @@ name: release
 #      (pre-releases such as v0.2.0-rc1 get only their own tag);
 #   3. create a GitHub release with generated notes and the client
 #      package (wheel + sdist) attached.
-# The tag must match tdata.__version__ in client/src/tdata/__init__.py.
+# Versions come from the tag everywhere: the image tags, its version label
+# and start-up log line (VERSION build arg), and the client package
+# (setuptools-scm). Nothing to bump by hand.
 
 on:
   push:
@@ -17,22 +19,7 @@ permissions:
   contents: read
 
 jobs:
-  check-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Tag matches the client version
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' client/src/tdata/__init__.py)
-          echo "tag $tag, tdata.__version__ $version"
-          if [ "$tag" != "$version" ]; then
-            echo "::error::tag v$tag does not match __version__ $version; bump client/src/tdata/__init__.py first"
-            exit 1
-          fi
-
   tests:
-    needs: check-version
     uses: ./.github/workflows/tests.yml
 
   image:
@@ -69,6 +56,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
 
   github-release:
     needs: image
@@ -77,6 +66,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # tags, for setuptools-scm
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
@@ -84,6 +75,7 @@ jobs:
         run: |
           python -m pip install build
           python -m build client --outdir dist
+          ls dist
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}

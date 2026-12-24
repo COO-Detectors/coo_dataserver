@@ -7,3 +7,6 @@ services:
     build:
       context: .
       dockerfile: Containerfile
+      args:
+        # e.g. VERSION=$(git describe --tags --always --dirty)
+        VERSION: ${VERSION:-dev}

@@ -55,4 +55,11 @@ RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/sbin/entrypoint.sh \
 VOLUME ["/data"]
 EXPOSE 22
 
+# Release version, from the git tag (set by the release workflow; local
+# builds pass `git describe` or leave it as "dev"). Last, so changing it
+# doesn't invalidate the cached layers above.
+ARG VERSION=dev
+LABEL org.opencontainers.image.version=$VERSION
+ENV COO_DATASERVER_VERSION=$VERSION
+
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/sbin/entrypoint.sh"]

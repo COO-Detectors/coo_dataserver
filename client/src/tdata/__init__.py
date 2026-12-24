@@ -20,4 +20,8 @@ Requires Python 3.13+, git, and git-annex on PATH. Standard library only.
 Modules: tdata.core (operations), tdata.cli, tdata.gui.
 """
 
-__version__ = "0.1.0"
+try:
+    # Written by setuptools-scm from the git tag when the package is built.
+    from ._version import version as __version__
+except ImportError:          # running from a source tree that was never built
+    __version__ = "0+unknown"

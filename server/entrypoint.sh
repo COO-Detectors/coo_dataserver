@@ -36,6 +36,8 @@ bool() {
     esac
 }
 
+log "coo-dataserver ${COO_DATASERVER_VERSION:-dev}"
+
 int() {
     [[ $2 =~ ^[0-9]+$ ]] || { log "$1 must be a number of seconds, got '$2'"; exit 1; }
     echo "$2"

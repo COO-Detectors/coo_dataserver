@@ -150,7 +150,10 @@ class Server:
 
     def start(self):
         if not os.environ.get("COO_TEST_SKIP_BUILD"):
-            run(["podman", "build", "-q", "-t", IMAGE, str(REPO)])
+            self.version = run(["git", "-C", str(REPO), "describe", "--tags",
+                                "--always", "--dirty"]).stdout.strip()
+            run(["podman", "build", "-q", "-t", IMAGE,
+                 "--build-arg", f"VERSION={self.version}", str(REPO)])
         # The real compose file, pointed at the image built above instead
         # of the released one.
         text = (REPO / "compose.yaml").read_text()
@@ -269,6 +272,17 @@ class ServerTest(unittest.TestCase):
 
     def test_01_admin_can_log_in(self):
         self.assertIn("hello admin,", S.admin.ssh("info").stdout)
+
+    def test_01b_image_reports_version(self):
+        version = getattr(S, "version", None)
+        if not version:
+            self.skipTest("image not built by this run (COO_TEST_SKIP_BUILD)")
+        logs = run(["podman", "logs", S.container()]).stdout
+        self.assertIn(f"coo-dataserver {version}", logs)
+        label = run(["podman", "image", "inspect", "--format",
+                     '{{index .Labels "org.opencontainers.image.version"}}',
+                     IMAGE]).stdout.strip()
+        self.assertEqual(label, version)
 
     def test_02_ukm_adds_users(self):
         for name in ("alice", "bob", "carol"):

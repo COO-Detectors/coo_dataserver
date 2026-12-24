@@ -22,6 +22,8 @@ jobs:
         python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # tags, for the version (setuptools-scm, git describe)
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -31,6 +33,7 @@ jobs:
         run: |
           python -m pip install ./client
           tdata --version
+          python -c "import tdata, sys; sys.exit(tdata.__version__ == '0+unknown')"
 
   server:
     # Builds the image and runs the real compose file with podman.
@@ -39,6 +42,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # tags, for the version (setuptools-scm, git describe)
       - name: Install git-annex, Xvfb and Tkinter
         run: |
           sudo apt-get update
