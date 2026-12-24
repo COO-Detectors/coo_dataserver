@@ -10,16 +10,27 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or PR cancels the older run.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   client:
     # Client unit tests: standard library only, no server or git-annex.
+    # The server only ever runs on Linux; on Windows and macOS only the
+    # client matters. macOS uses the Intel runner (GitHub's arm64 macOS
+    # runners are often short of capacity) with one Python version.
     name: client (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.13", "3.14"]
+        include:
+          - os: macos-15-intel
+            python: "3.14"
     steps:
       - uses: actions/checkout@v4
         with:
