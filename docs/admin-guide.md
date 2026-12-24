@@ -1,0 +1,280 @@
+# Administrator guide
+
+Looking after a running COO data server: users and keys, who may create and
+update datasets, web access, existing repositories, and routine checks.
+To install or upgrade the server, see the [deployment guide](deployment.md).
+How the pieces fit together is in [implementation](implementation.md).
+
+Almost everything is done **over ssh with your admin key**: nobody needs to
+clone gitolite's admin repo for day-to-day work. The examples use
+
+```bash
+ssh -p 2222 git@coo-nas.caltech.edu COMMAND
+```
+
+written below as `ssh git@HOST COMMAND`. `ssh git@HOST help` lists the
+commands you can run; most print their own help with `-h`.
+
+The server's user management is [gitolite](https://gitolite.com/gitolite/).
+This guide covers what we use; gitolite's documentation has the rest:
+[user commands](https://gitolite.com/gitolite/user.html),
+[wild repos and `perms`](https://gitolite.com/gitolite/wild.html),
+[`ukm`](https://gitolite.com/gitolite/contrib/ukm.html),
+[`sskm`](https://gitolite.com/gitolite/contrib/sskm.html),
+[the config file](https://gitolite.com/gitolite/conf.html).
+
+- [Who's who: roles and rights](#whos-who-roles-and-rights)
+- [Users and keys](#users-and-keys)
+- [Roles: creators and uploaders](#roles-creators-and-uploaders)
+- [Rights on one dataset](#rights-on-one-dataset)
+- [Web passwords](#web-passwords)
+- [Deleting a dataset](#deleting-a-dataset)
+- [Per-dataset settings (admin repo)](#per-dataset-settings-admin-repo)
+- [HTTP-only folders](#http-only-folders)
+- [Bringing in existing repositories](#bringing-in-existing-repositories)
+- [The web copies](#the-web-copies)
+- [Logs and troubleshooting](#logs-and-troubleshooting)
+
+## Who's who: roles and rights
+
+| Who | Can |
+|---|---|
+| anyone with a key | read (check out, pull) every dataset; set their own web password; add their own extra keys (`sskm`) |
+| **creators** | also create new datasets; they own what they create |
+| a dataset's **owner** (its creator) | push to it; let others push to it (`perms`); delete it (`D`) |
+| **uploaders** | push to every dataset |
+| **admins** | manage keys (`ukm`) and roles (`roles`), and the admin repo |
+
+The admin named at first start (`ADMIN_NAME`, default `admin`) is in both
+roles. Admins are whoever can write to the admin repo; there is one admin
+unless you add more there (see [per-dataset settings](#per-dataset-settings-admin-repo)).
+
+## Users and keys
+
+A user exists as soon as they have a key. Users send you their **public**
+key (`id_ed25519.pub`) and the name they want.
+
+**Admins: `ukm`**
+
+```bash
+cat alice.pub  | ssh git@HOST ukm add alice          # new user alice
+cat laptop.pub | ssh git@HOST ukm add alice@laptop   # a second key for alice
+ssh git@HOST ukm list
+ssh git@HOST ukm del alice@laptop
+```
+
+Removing a user's last key locks them out. Anything they created stays;
+their roles and per-dataset rights stay listed until you remove them.
+
+**Users: `sskm`** (self-service: their own extra keys, once they have one
+working key)
+
+```bash
+cat ~/.ssh/new.pub | ssh git@HOST sskm add @laptop   # with the key that already works
+ssh -i ~/.ssh/new git@HOST sskm confirm-add @laptop  # then with the new key
+ssh git@HOST sskm list
+ssh git@HOST sskm del @laptop                        # then confirm-del from another key
+```
+
+**Key names are checked.** Every key is stored as `USER.pub` or
+`USER@LABEL.pub`, with no folders (gitolite's `sskm` only works with that
+layout).
+
+- USER: lowercase letters, digits, `.` and `-`, e.g. `jsmith`.
+- LABEL: lowercase letters, digits and `-`, e.g. `laptop`, `lab-pc2`.
+- `ukm add` and `sskm` refuse other names. `ukm del` always works, so a
+  badly named key can be removed.
+
+Don't force-push the admin repo (`ukm`, `sskm` and `roles` commit to it
+too). If two key or role changes run at the same moment, one may fail; run
+it again.
+
+## Roles: creators and uploaders
+
+```bash
+ssh git@HOST roles                          # who has which role (anyone can list)
+ssh git@HOST roles add alice creators       # may create datasets
+ssh git@HOST roles add carol uploaders      # may push to every dataset
+ssh git@HOST roles del carol uploaders
+```
+
+- The user doesn't need a key yet; the role waits for them.
+- Taking `creators` away doesn't affect datasets they already own.
+- `tdata list` and `tdata status` show users what they can do, and the
+  `tdata` window greys out what they can't.
+
+## Rights on one dataset
+
+The owner of a dataset (its creator) can let others push to just that
+dataset, without making them uploaders:
+
+```bash
+ssh git@HOST perms run42 + WRITERS bob      # bob may push to run42
+ssh git@HOST perms run42 - WRITERS bob
+ssh git@HOST perms -l run42                 # list
+ssh git@HOST desc run42 "Cosmic run, Jan 2027"   # short description
+```
+
+Everyone with a key can read every dataset; there's no way to hide one
+dataset from some users. (gitolite's `READERS` role is enabled, but the
+catch-all read rule already covers everyone.)
+
+## Web passwords
+
+Each user sets their own web password, which is separate from their ssh
+key: `tdata web-password` (or `ssh git@HOST htpasswd`). Their web login is
+their user name. Users without a password have no web access.
+
+Passwords are stored with bcrypt in `data/auth/htpasswd` on the server. To
+take away someone's web access, delete their line from that file; rclone
+notices the change. Removing their keys alone doesn't remove their web
+password.
+
+## Deleting a dataset
+
+Only the dataset's owner can delete it, with gitolite's `D` command (see
+`ssh git@HOST D -h`):
+
+```bash
+ssh git@HOST D unlock run42
+ssh git@HOST D rm run42
+```
+
+Its web copy disappears at the next re-sync. A deleted dataset is gone from
+the server; only backups and any `tdata create` original can bring it back.
+
+## Per-dataset settings (admin repo)
+
+A few things need an edit to gitolite's config, which lives in the hidden
+`gitolite-admin` repo. Only the admin can clone it:
+
+```bash
+git clone ssh://git@coo-nas.caltech.edu:2222/gitolite-admin
+# edit conf/gitolite.conf, then:
+git commit -am "Keep run42 off the web"
+git push
+```
+
+Settings we support, as lines under a `repo` block:
+
+```
+repo run42
+    config httpshare.enabled = false   # never publish run42 on the web side
+repo beam/run7
+    config httpshare.branch = calib    # publish this branch instead of the default
+```
+
+`SHARE_DEFAULT=false` on the server publishes nothing unless a repo has
+`httpshare.enabled = true`.
+
+Leave `conf/roles.conf` and `keydir/` to the `roles`, `ukm` and `sskm`
+commands; never force-push. A push with a bad key name under `keydir/` is
+refused.
+
+**Adding another admin.** `ukm` and `roles` treat anyone who can write to
+`gitolite-admin` as an admin. In `conf/gitolite.conf`, add them to the two
+`RW+` lines under `repo gitolite-admin`:
+
+```
+repo gitolite-admin
+    RW+                                          =   admin bob
+    RW+     VREF/NAME/keydir/...  (unchanged)    =   admin bob
+```
+
+Also add them to `creators` and `uploaders` with `roles` if they should
+have those rights too.
+
+## HTTP-only folders
+
+Plain data that isn't a dataset (photos, file dumps) can be published on
+the web side as-is: copy it into a folder under `data/www` on the server,
+e.g.
+
+```bash
+rsync -a run-photos/ server:/volume1/docker/coo_dataserver/data/www/run-photos/
+```
+
+It's served at `WEB_URL/run-photos/` with the same logins. `tdata list`
+shows it as "web only", and anyone trying to clone or push to that name is
+told to use the web address instead. The server never changes these
+folders, and no dataset can be created with the same name. Delete the
+folder to unpublish it.
+
+## Bringing in existing repositories
+
+Existing **bare** git-annex repositories can be handed to the server as
+they are, following gitolite's
+[documented procedure](https://gitolite.com/gitolite/basic-admin.html)
+(appendix 1) plus one step for wild repos. Their history, git-annex
+records and content are kept; nothing is copied over the network.
+
+<!-- TODO: not yet tried on the DiskStation. A helper script
+     ('adopt-dataset') that does and checks these steps is planned. -->
+
+For each repo, with the server stopped (or nobody using it):
+
+1. **Name.** The folder name minus `.git` becomes the dataset name: letters,
+   digits, `_`, `.`, `-`, `+`, starting with a letter or digit.
+2. **Put it in place** as `data/git/repositories/NAME.git`. On the
+   DiskStation, a copy between shared folders is a real copy, but on the
+   same volume a reflink copy is instant and takes no extra space:
+   ```bash
+   cp -a --reflink=always /volume1/OLD/NAME.git /volume1/docker/coo_dataserver/data/git/repositories/
+   ```
+3. **Owner.** Record who owns it (a gitolite user name):
+   ```bash
+   echo admin > data/git/repositories/NAME.git/gl-creator
+   ```
+4. **Default branch.** Make sure HEAD names the branch that has the data
+   (`git --git-dir=NAME.git symbolic-ref HEAD` shows it):
+   ```bash
+   git --git-dir=data/git/repositories/NAME.git symbolic-ref HEAD refs/heads/main
+   ```
+   `tdata` copes if it's wrong, but plain `git clone` gives an empty folder.
+5. **Ownership.** Give the files to the server's `git` user (`GIT_UID`,
+   default 1000): `chown -R 1000:1000 data/git/repositories/NAME.git`.
+6. **Start (or restart) the server.** `gitolite setup` runs at every start:
+   it installs gitolite's and our hooks into every repo (replacing any
+   existing `update` and `post-receive` hooks) and builds the web copies.
+
+Afterwards it behaves like any other dataset. One difference: it lacks the
+`.gitattributes` that `tdata create` writes. Without `* -text` in it,
+Windows users' updates may change line endings in small text files; an
+uploader can add the file from `tdata create` with a normal `tdata update`.
+
+## The web copies
+
+The server keeps a plain copy of every dataset in `data/www` for the web
+side and refreshes it after every push, on a timer (`RESYNC_INTERVAL`,
+default 10 minutes, for changes no hook saw), and at start. It's never
+edited by hand. To force a full refresh (e.g. after restoring a backup):
+
+```bash
+docker compose exec -u git gitolite annex-checkout all --force
+```
+
+(`podman-compose` works the same.) Progress and errors go to
+`data/git/.annex-checkout/log`.
+
+## Logs and troubleshooting
+
+| Where | What |
+|---|---|
+| `docker compose logs gitolite` | start-up, sshd |
+| `data/git/.gitolite/logs/` | every gitolite command and push, with user names |
+| `data/git/.annex-checkout/log` | web copy refreshes |
+| `docker compose logs webdav` | web requests and login failures |
+
+Common problems:
+
+- **A user gets `Permission denied (publickey)`.** Check `ukm list` for
+  their key, and ask them to run `ssh -p 2222 git@HOST info` to see which
+  name the server knows them as.
+- **A dataset isn't on the web.** Check the annex-checkout log, and whether
+  `httpshare.enabled = false` is set for it. A brand-new dataset appears
+  within seconds of the push.
+- **A file 404s on the web.** Its content hasn't reached the server (sent
+  with plain git but not `git annex copy`). `tdata update` always sends
+  content first.
+- **Backups:** back up `data/git` and `data/auth` (and `data/ssh`, so
+  clients don't see a changed host key). `data/www` can always be rebuilt.

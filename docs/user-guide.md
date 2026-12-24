@@ -5,7 +5,12 @@
 
 This guide is for people who use the COO detector test data: download it,
 keep it up to date, and (if you're allowed) add new data. You don't need to
-know git or git-annex. The `tdata` tool runs them for you.
+know git or git-annex. The `tdata` tool runs them for you. If you do know
+git-annex, [section 11](#11-doing-it-with-git-and-git-annex-directly) lists
+what each `tdata` command runs, so you can work without it.
+
+Looking after the server or its users? See the
+[administrator guide](admin-guide.md) instead.
 
 Server: **coo-nas.caltech.edu**
 - data access (`tdata`, ssh): port **2222**
@@ -330,3 +335,98 @@ tdata create NAME FOLDER -m "what it is" # new dataset (creators)
 tdata web-password                       # set/change your web password
 tdata-gui                                # the window
 ```
+
+## 11. Doing it with git and git-annex directly
+
+`tdata` only runs ordinary git, git-annex and ssh commands; anything it
+does you can do by hand. The lines below are what each command runs (with
+`HOST` = `coo-nas.caltech.edu`, `URL` = `ssh://git@HOST:2222/NAME`).
+
+If you set `GIT_SSH_COMMAND` (e.g. to pick a key), also set
+`GIT_ANNEX_USE_GIT_SSH=1`, or git-annex ignores it. `tdata` does this for
+you.
+
+**`tdata list`**: what you can read (R) and write (W), and web-only folders
+
+```bash
+ssh -p 2222 git@HOST info
+ssh -p 2222 git@HOST web-only
+```
+
+**`tdata checkout NAME`**
+
+```bash
+git clone URL NAME && cd NAME
+git config annex.private true        # before init: the server never records this copy
+git annex init
+git annex untrust here               # never counted as a backup
+git annex wanted . anything          # 'pull' fetches everything from now on
+git annex get --from origin .
+```
+
+With `--no-data`: `git annex wanted . present` instead, and no `get`.
+
+**`tdata pull`**
+
+```bash
+git annex sync --no-push --no-content origin
+git annex get --auto --from origin .
+```
+
+**`tdata get FILE...`** and **`tdata drop FILE...`**
+
+```bash
+git annex get --from origin FILE...
+git annex drop FILE...               # refused unless the server has a copy
+```
+
+**`tdata update -m "message"`**
+
+```bash
+git annex add .                      # big files into git-annex (by .gitattributes)
+git add -A .                         # small files and deletions
+git commit -m "message"
+git annex copy --to origin .         # content first...
+git annex sync --no-content origin   # ...then the history
+```
+
+**`tdata create NAME FOLDER -m "message"`**
+
+```bash
+cd FOLDER
+git init -b main
+git annex init "YOURNAME's original copy"
+git annex wanted . anything
+printf '* -text\n* annex.largefiles=largerthan=64kb\n.gitattributes annex.largefiles=nothing\n' > .gitattributes
+git annex add . && git add -A . && git commit -m "message"
+git remote add origin URL
+git push -u origin main git-annex    # creates the dataset on the server
+git annex copy --to origin .
+git annex sync --no-content origin
+git annex adjust --unlock            # Windows only
+```
+
+**`tdata status`**
+
+```bash
+git status --short                   # local changes
+git annex find --not --in=here       # files not downloaded
+ssh -p 2222 git@HOST info            # your access
+```
+
+**`tdata web-password`**
+
+```bash
+ssh -p 2222 git@HOST htpasswd        # shows the password as you type
+```
+
+Things to keep in mind if you work by hand:
+
+- **Send content before (or with) the history.** Pushing only with git
+  leaves files on the server that have no content yet; they show as broken
+  links on the web until `git annex copy --to origin` sends them.
+- **Don't set up a checkout without `annex.private` and `untrust`**, or the
+  server's records will count your laptop as a copy of the data.
+- **New datasets use the branch `main`.** Older ones may use `master`;
+  `git clone` checks out the dataset's default branch.
+
