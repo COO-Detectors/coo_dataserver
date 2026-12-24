@@ -11,6 +11,6 @@ tdata checkout NAME
 tdata-gui                     # or: tdata gui, or: python -m tdata
 ```
 
-Needs Python 3.9+, plus git and git-annex on PATH; see the main README for
+Needs Python 3.13+, plus git and git-annex on PATH; see the main README for
 installing git-annex on Linux, macOS and Windows. The window needs Tkinter,
 which most Pythons include (Homebrew: `brew install python-tk`).

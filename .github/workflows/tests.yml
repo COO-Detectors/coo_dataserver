@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.11", "3.14"]
+        python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,25 +29,6 @@ jobs:
       - name: Package installs and runs
         run: |
           python -m pip install ./client
-          tdata --version
-
-  client-el9:
-    # Oldest supported Python: the system python3 (3.9) of RHEL/AlmaLinux 9,
-    # common on lab machines. setup-python no longer offers 3.9.
-    name: client (AlmaLinux 9, system Python)
-    runs-on: ubuntu-latest
-    container: docker.io/library/almalinux:9
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Python
-        run: dnf -y install python3 python3-pip
-      - name: Unit tests
-        run: |
-          python3 --version
-          python3 -W error::ResourceWarning -m unittest discover -s client/tests -v
-      - name: Package installs and runs
-        run: |
-          python3 -m pip install ./client
           tdata --version
 
   server:
