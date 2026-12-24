@@ -7,7 +7,7 @@ name = "coo-tdata"
 dynamic = ["version"]
 description = "Very small front end to git-annex for sharing detector test data"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 dependencies = []          # standard library only; needs git + git-annex on PATH
 classifiers = [
     "Programming Language :: Python :: 3",

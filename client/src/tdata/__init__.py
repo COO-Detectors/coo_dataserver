@@ -16,7 +16,7 @@ this package only runs them in the right order.
     tdata drop PATH...                free local space (server keeps a copy)
     tdata gui                         open the window (also: no arguments)
 
-Requires Python 3.8+, git, and git-annex on PATH. Standard library only.
+Requires Python 3.9+, git, and git-annex on PATH. Standard library only.
 Modules: tdata.core (operations), tdata.cli, tdata.gui.
 """
 

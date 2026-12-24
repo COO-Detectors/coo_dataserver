@@ -241,7 +241,7 @@ before the git push, so this doesn't happen with it.
 
 ## Client: `tdata`
 
-Needs Python 3.8+, git, and git-annex. Install the package from this repo:
+Needs Python 3.9+, git, and git-annex. Install the package from this repo:
 
 ```bash
 pip install ./client      # or: pipx install ./client
@@ -322,7 +322,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 GitHub Actions ([.github/workflows/tests.yml](.github/workflows/tests.yml))
-runs the client tests on Linux, Windows and macOS (Python 3.9 and 3.13) and
+runs the client tests on Linux, Windows and macOS (Python 3.11 and 3.14),
+on AlmaLinux 9's system Python 3.9 (the oldest supported), and
 the integration test on Ubuntu, on every push to `main` and every pull
 request.
 
