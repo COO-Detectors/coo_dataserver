@@ -209,7 +209,7 @@ podman with SELinux on, git-annex 10.20261208 on the client):
 - HTTP-only folders: clone/checkout/push get the HTTPS-only message;
   `tdata list` shows "web only";
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for
-  owners, nothing greyed when the server is down.
+  owners; Create asks first, and Cancel changes nothing.
 - `tdata checkout` prints the download size from git-annex's keys before
   downloading (asks only on a terminal or in the window);
 - trust: the server untrusts the `tdata create` original and a hand-made

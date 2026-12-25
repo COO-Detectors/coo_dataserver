@@ -301,6 +301,9 @@ your PATH). The window has the same actions as the command line:
 3. Buttons: **Create**, **Checkout**, **Pull**, **Update**, **Status**,
    **List**, and **Web password...** (section 8).
 
+**Create** publishes everything in **Folder**. It first shows the folder,
+the number of files and their size, and asks; check that it's the right one.
+
 Buttons you're not allowed to use are greyed out, with the reason shown
 underneath. Progress and messages appear in the log area. The window can't
 ask for an ssh passphrase, so load your key into the agent first (section

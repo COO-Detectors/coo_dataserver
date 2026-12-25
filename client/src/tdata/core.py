@@ -42,6 +42,19 @@ def human_size(n):
             return f"{n:.1f} {unit}"
 
 
+def folder_size(d):
+    """(bytes, files) in folder d, without following links."""
+    total = files = 0
+    for top, _, names in os.walk(d):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(top, n)).st_size
+            except OSError:
+                pass                    # unreadable or just deleted
+            files += 1
+    return total, files
+
+
 # --------------------------------------------------------------------------
 # running commands
 # --------------------------------------------------------------------------
@@ -328,7 +341,10 @@ class Tdata:
                 self.r.out(f"  {'web only':<10}  {name}   ({url})")
         return names
 
-    def create(self, name, folder=None, message=None):
+    def create(self, name, folder=None, message=None, confirm=None):
+        """Publish a folder as a new dataset. If confirm is given, it's
+        called with a description of the folder first; nothing is changed
+        unless it returns true. Returns the folder, or None if refused."""
         self.check_tools()
         url = self.url(name)
         d = Path(folder or Path(name).name).resolve()
@@ -340,6 +356,14 @@ class Tdata:
             raise TdataError(
                 f"'{user}' may not create datasets; ask an admin to run "
                 f"'ssh git@SERVER roles add {user} creators'")
+        if confirm is not None:
+            size, files = folder_size(d)
+            if not confirm(f"This makes a new dataset '{name}' from "
+                           f"everything in\n{d}\n({files} file"
+                           f"{'' if files == 1 else 's'}, {human_size(size)}) "
+                           f"and uploads it."):
+                self.r.out("cancelled; nothing was changed")
+                return None
         d.mkdir(parents=True, exist_ok=True)
         self.r.out(f"creating dataset {name} from {d}")
         self.r.git("init", "-q", cwd=d)
