@@ -29,7 +29,8 @@ Questions, access requests: **TODO: contact name / email / channel**
   see what changed and get back older versions.
 - The **server keeps the master copy** of every dataset. Your copy (a
   "checkout") is a working copy for you to read and analyse. It's treated as
-  throwaway: delete it whenever you like, and nobody relies on it as a backup.
+  throwaway: delete it whenever you like
+  ([how](#deleting-a-checkout)), and nobody relies on it as a backup.
 - **Big files** (over 64 kB) are stored specially so they're only downloaded
   when you need them. Small files (notes, configs, scripts) are kept like
   normal text files. You don't have to do anything about this; `tdata`
@@ -123,6 +124,13 @@ the key from another one yourself:
 ssh -p 2222 git@coo-nas.caltech.edu sskm add @laptop < laptop.pub
 # then on the new computer:
 ssh -p 2222 git@coo-nas.caltech.edu sskm confirm-add @laptop
+```
+
+In **PowerShell**, `<` and a plain `@laptop` don't work. Use:
+
+```powershell
+cmd /c "ssh -p 2222 git@coo-nas.caltech.edu sskm add @laptop < laptop.pub"
+ssh -p 2222 git@coo-nas.caltech.edu sskm confirm-add '@laptop'
 ```
 
 The label after `@` is any short name of your choice (lowercase letters,
@@ -243,6 +251,13 @@ The message says what you changed; everyone sees it in the history.
 tdata create run43-beamtest ./folder-with-the-files -m "Beam test, 2027-01-10"
 ```
 
+> **On macOS and Linux, this changes the folder you publish.** Its big files
+> become read-only links to a store inside the folder (`.git/annex`). You can
+> still open and read them, but a program that writes to them will fail, and
+> moving one out of the folder moves only the link. Don't run it on a
+> folder that's still being written to: wait until the run is finished, or
+> publish a copy.
+
 Dataset names: letters, digits, `-`, `_`, `.`, and `/` for sub-folders
 (e.g. `beamtest/run43`). Choose carefully; names can't easily be changed.
 <!-- TODO: agree a naming convention? -->
@@ -273,6 +288,22 @@ it current with a scheduled `tdata -C /path/to/run42-cosmics pull` (cron
 on Linux and macOS, Task Scheduler on Windows). `tdata status` shows
 whether a folder is a full copy. If the machine is retired, ask the admin
 to mark the copy as gone.
+
+### Deleting a checkout
+
+First run `tdata status` in it, and send anything you want to keep: changes
+you haven't sent are lost. Then, on macOS and Linux:
+
+```bash
+chmod -R u+w run42-cosmics && rm -rf run42-cosmics
+```
+
+The `chmod` is needed because the downloaded data is write-protected; without
+it `rm` says "Permission denied". On Windows, delete the folder as usual.
+To delete only the data and keep the file names, use `tdata drop .` instead.
+
+Before deleting a **full copy**, tell the admin, because the server counts it
+as a backup.
 
 ### Good to know
 

@@ -29,6 +29,10 @@ and datasets.
 
 ## Quick start (any Linux host)
 
+Pick the newest version on the
+[releases page](https://github.com/COO-Detectors/coo_dataserver/releases)
+and use it instead of `0.1.0-alpha.3` below (in all four places).
+
 ```bash
 git clone https://github.com/COO-Detectors/coo_dataserver.git
 cd coo_dataserver
@@ -37,11 +41,11 @@ cat > .env <<'EOF'
 ADMIN_KEY=ssh-ed25519 AAAA... you@laptop
 WEB_URL=https://data.example.org:4443
 SSH_PORT=2222
-IMAGE_TAG=0.1.0
+IMAGE_TAG=0.1.0-alpha.3
 EOF
 # the server image, from the release (see "Getting the server image"):
-curl -LO https://github.com/COO-Detectors/coo_dataserver/releases/download/v0.1.0/coo_dataserver-image-0.1.0.tar.gz
-docker load -i coo_dataserver-image-0.1.0.tar.gz
+curl -LO https://github.com/COO-Detectors/coo_dataserver/releases/download/v0.1.0-alpha.3/coo_dataserver-image-0.1.0-alpha.3.tar.gz
+docker load -i coo_dataserver-image-0.1.0-alpha.3.tar.gz
 docker compose up -d          # or: podman-compose up -d
 docker compose logs gitolite  # first line shows the version
 ```
@@ -66,7 +70,7 @@ Put these in `.env` next to `compose.yaml` (or in the environment):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `IMAGE_TAG` | `latest` | server release to run, e.g. `0.1.0` or `0.1.0-alpha.1`; pin it in production |
+| `IMAGE_TAG` | `latest` | server release to run, e.g. `0.2.0` or `0.1.0-alpha.3`. Always set it: `latest` only exists once there's a release that isn't a pre-release |
 | `ADMIN_KEY` / `ADMIN_KEY_FILE` | | admin public key (one line), used on first start only |
 | `ADMIN_NAME` | `admin` | gitolite name for that key (lowercase letters, digits, `.`, `-`) |
 | `WEB_URL` | `https://DOMAIN` | public web address, with the port if not 443; shown in messages |
@@ -151,8 +155,9 @@ volumes are btrfs, so web copies share disk blocks with the datasets.
    ADMIN_KEY=ssh-ed25519 AAAA... you@laptop
    WEB_URL=https://coo-nas.caltech.edu:4443
    SSH_PORT=2222
-   IMAGE_TAG=0.1.0
+   IMAGE_TAG=0.1.0-alpha.3
    ```
+   For `IMAGE_TAG`, use the newest version on the releases page.
    If existing datasets are going to be brought in, put the project on the
    same volume as them (see
    [bringing in existing repositories](admin-guide.md#bringing-in-existing-repositories)).

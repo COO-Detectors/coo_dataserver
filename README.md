@@ -44,6 +44,7 @@ browser / network drive ──HTTPS──▶ rclone ──▶ web copy of every 
 
 ## Status
 
-Early: pre-release (`v0.1.0-alpha.1`). Tested end to end on Linux (rootless
+Early: pre-releases only so far (see
+[releases](https://github.com/COO-Detectors/coo_dataserver/releases)). Tested end to end on Linux (rootless
 podman) and with Windows 11 clients; not yet run on the DiskStation or on a
 Mac. See [Development](docs/development.md#status) for details.
