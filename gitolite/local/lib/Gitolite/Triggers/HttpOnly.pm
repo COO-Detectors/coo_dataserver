@@ -7,7 +7,8 @@ package Gitolite::Triggers::HttpOnly;
 # creating a dataset that would clash with the folder).
 #
 # A name is "HTTP only" when WWW_ROOT/NAME is a directory without a .git
-# inside it. Dataset checkouts always have one.
+# inside it and no dataset has that name. (A dataset that isn't shared on the
+# web can have a plain folder of the same name; it must stay reachable.)
 
 use strict;
 use warnings;
@@ -42,6 +43,7 @@ sub input {
     my $www = $s{WWW_ROOT} or return;
     my $dir = "$www/$repo";
     return unless -d $dir and not -e "$dir/.git";
+    return if $s{REPO_BASE} and -d "$s{REPO_BASE}/$repo.git";
 
     my $url = ( $s{WEB_URL} || '' ) . "/$repo/";
     _die "'$repo' is served over HTTPS only (it is not a git-annex dataset):\n"

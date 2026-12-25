@@ -24,6 +24,7 @@ tests, CI and releases, and what's been tested. How it works inside is in
 | `gitolite/` | `gitolite.rc`, initial `gitolite.conf` and `roles.conf`; `local/` = gitolite `LOCAL_CODE` (commands, hooks, triggers) |
 | `client/` | the `coo-tdata` Python package: `src/tdata/{core,cli,gui}.py`, unit tests in `client/tests/` |
 | `tests/test_server.py` | integration test: real image, real compose file, two layers of users |
+| `tests/test_annex_checkout.py` | the web-copy worker on its own: what it may change or delete |
 | `docs/` | user, admin, deployment, implementation and development docs |
 | `.github/workflows/` | `tests.yml` (every push and PR), `release.yml` (`v*` tags) |
 
@@ -66,6 +67,14 @@ running them:
 
 ```bash
 python3 -m unittest discover -s client/tests -v
+```
+
+**Web-copy worker tests** (Linux with bash, git and util-linux; seconds, no
+containers or git-annex). The command below for the integration test runs
+these too; on their own:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_annex*' -v
 ```
 
 **Server integration test** (Linux with podman, podman-compose, git,
@@ -190,6 +199,8 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   listings and downloads work; `.git*` hidden; writes refused; HSTS (Caddy);
   rclone's own port bound to 127.0.0.1 only; new files visible within
   seconds, including after a bare `git annex copy --to` with no push;
+- the web-copy worker leaves alone plain folders that contain a git
+  repository or share a name with an unshared dataset, and nested datasets;
 - HTTP-only folders: clone/checkout/push get the HTTPS-only message;
   `tdata list` shows "web only";
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for

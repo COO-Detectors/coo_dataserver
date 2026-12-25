@@ -37,6 +37,17 @@ RUN f=/usr/local/share/coo-dataserver/local/commands/htpasswd \
  && sed -Ei "s/([\"'])-mb([\"'])/\1-Bb\2/" "$f" \
  && grep -Eq "[\"']-Bb[\"']" "$f" \
  && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/htpasswd, -mb changed to -Bb (bcrypt)' "$f"
+# git-annex-shell: gitolite's own wrapper, with one change: it names the repo
+# folder in full (run1.git). Upstream passes 'run1', and once a dataset
+# 'run1/calib' exists there is a plain folder of that name, which git-annex
+# then opens instead of run1.git. Same check as above that the patch applied.
+ADD https://raw.githubusercontent.com/sitaramc/gitolite/${GITOLITE_VERSION}/src/commands/git-annex-shell \
+    /usr/local/share/coo-dataserver/local/commands/git-annex-shell
+RUN f=/usr/local/share/coo-dataserver/local/commands/git-annex-shell \
+ && grep -Fq '/$repo$end";' "$f" \
+ && sed -i 's|/$repo$end";|/$repo.git$end";|' "$f" \
+ && grep -Fq '/$repo.git$end";' "$f" \
+ && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/git-annex-shell, with .git added to the repo path' "$f"
 COPY server/annex-checkout server/annex-untrust-new /usr/local/bin/
 COPY server/sshd_config /etc/ssh/sshd_config
 COPY server/entrypoint.sh /usr/local/sbin/entrypoint.sh

@@ -19,6 +19,12 @@
 # changes the git-annex branch or journal, so the periodic 'all' picks it
 # up even when no hook fired.
 #
+# Only folders this script made are ever changed or removed: a web copy is a
+# folder whose .git has the bare repo of the same name as its origin (see
+# is_ours). Anything else in $WWW_ROOT is somebody's plain data, even if it
+# has a .git in it or shares its name with a dataset. Web copies may be
+# nested (datasets 'run1' and 'run1/calib'); each leaves the other alone.
+#
 # Per-repo settings, from gitolite.conf ('config' lines, written into the
 # bare repo's git config):
 #   httpshare.enabled = true|false   (default: SHARE_DEFAULT)
@@ -62,26 +68,63 @@ fingerprint() {
     } | sha1sum | cut -d' ' -f1
 }
 
+# Is $WWW_ROOT/REPO a web copy made by this script? Reads the config file
+# directly, so git doesn't go looking in parent folders.
+is_ours() {
+    [ -d "$WWW_ROOT/$1/.git" ] &&
+        [ "$(git config --file "$WWW_ROOT/$1/.git/config" \
+                --get remote.origin.url 2>/dev/null)" = "$REPO_BASE/$1.git" ]
+}
+
+# Does a folder hold any files, not counting git checkouts inside it?
+has_loose_files() {
+    [ -n "$(find "$1" -mindepth 1 \
+        \( -type d -exec test -e '{}/.git' \; -prune \) -o \
+        \( ! -type d -print -quit \) )" ]
+}
+
 # Does REPO need a refresh? (cheap; used by 'all')
 needs_refresh() {
-    local repo=$1 bare="$REPO_BASE/$1.git" co="$WWW_ROOT/$1"
+    local bare="$REPO_BASE/$1.git"
     local fp="$STATE_DIR/fingerprint/$(key_of "$1")"
     [ -f "$fp" ] || return 0
     if enabled "$bare"; then
-        [ -d "$co/.git" ] || return 0
+        is_ours "$1" || return 0
     else
-        [ -e "$co" ] && return 0
+        is_ours "$1" && return 0
     fi
     [ "$(fingerprint "$bare")" != "$(cat "$fp")" ]
 }
 
+# Make a new, still empty web copy of REPO. It's put together elsewhere and
+# moved into place, so $co/.git is always complete.
+create_checkout() {
+    local bare=$1 co=$2 tmp
+    tmp=$(mktemp -d "$STATE_DIR/new.XXXXXX") || return 1
+    git -c init.defaultBranch=unused init -q "$tmp" &&
+        git -C "$tmp" remote add origin "$bare" &&
+        mkdir -p "$co" &&
+        mv -T "$tmp/.git" "$co/.git"
+    local rc=$?
+    rm -rf "$tmp"
+    return $rc
+}
+
+# Remove REPO's web copy, but not other checkouts inside its folder.
 remove_checkout() {
-    local co=$1 d
-    [ -e "$co" ] || return 0
-    case $co in "$WWW_ROOT"/?*) ;; *) log "refusing to remove $co"; return 1 ;; esac
-    # git-annex makes its object directories read-only.
-    chmod -R u+w "$co" && rm -rf "$co"
-    d=$(dirname "$co")
+    local co="$WWW_ROOT/$REPO" d tmp
+    is_ours "$REPO" || { log "refusing to remove $co: not a web copy"; return 1; }
+    # With an empty index every file is untracked. 'clean' with a single -f
+    # skips folders that are git checkouts themselves.
+    git -C "$co" read-tree --empty && git -C "$co" clean -q -fdx ||
+        { log "ERROR: could not empty $co"; return 1; }
+    # Move .git away first: that's one step, so an interrupted removal can't
+    # leave half a checkout behind that is_ours no longer recognises.
+    tmp=$(mktemp -d "$STATE_DIR/old.XXXXXX") && mv "$co/.git" "$tmp/" || return 1
+    # git-annex makes its object folders read-only. Only change folders: the
+    # files may be hard links to the bare repo's own content.
+    find "$tmp" -type d -exec chmod u+w {} + && rm -rf "$tmp"
+    d=$co
     while [ "$d" != "$WWW_ROOT" ] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done
 }
 
@@ -105,22 +148,26 @@ pick_ref() {
 refresh() {
     local bare="$REPO_BASE/$REPO.git" co="$WWW_ROOT/$REPO" ref
     if [ ! -d "$bare" ]; then
-        [ -e "$co" ] && { log "repo is gone, removing checkout"; remove_checkout "$co"; }
+        is_ours "$REPO" && { log "repo is gone, removing checkout"; remove_checkout; }
         rm -f "$STATE_DIR/fingerprint/$(key_of "$REPO")" \
               "$STATE_DIR/cleanup/$(key_of "$REPO")"
         return 1   # nothing to fingerprint
     fi
     if ! enabled "$bare"; then
-        [ -e "$co" ] && { log "sharing disabled, removing checkout"; remove_checkout "$co"; }
-        return 0
+        is_ours "$REPO" || return 0
+        log "sharing disabled, removing checkout"
+        remove_checkout
+        return
     fi
 
-    if [ ! -d "$co/.git" ]; then
-        if [ -e "$co" ]; then log "ERROR: $co exists but is not a checkout"; return 1; fi
+    if ! is_ours "$REPO"; then
+        # A folder that only groups other web copies (run1/calib) is fine.
+        if [ -e "$co/.git" ] || { [ -e "$co" ] && has_loose_files "$co"; }; then
+            log "ERROR: $co exists but is not this dataset's web copy; move it away"
+            return 1
+        fi
         log "creating checkout"
-        mkdir -p "$co" &&
-            git -c init.defaultBranch=unused init -q "$co" &&
-            git -C "$co" remote add origin "$bare" || return 1
+        create_checkout "$bare" "$co" || { log "ERROR: cannot create $co"; return 1; }
     fi
     cd "$co" || return 1
     git fetch -q --prune origin || { log "ERROR: fetch failed"; return 1; }
@@ -141,8 +188,9 @@ refresh() {
         log "no branch to check out yet"
         return 0
     fi
+    # A single -f: never clean away another dataset's web copy inside this one.
     git -c advice.detachedHead=false checkout -q -f --detach "$ref" &&
-        git clean -q -ffd || { log "ERROR: checkout of $ref failed"; return 1; }
+        git clean -q -fd || { log "ERROR: checkout of $ref failed"; return 1; }
 
     if $annex; then
         # Files whose content the server does not have yet stay missing
@@ -232,12 +280,12 @@ case "${1:-}" in
             $force || needs_refresh "$repo" || continue
             run "$repo"
         done
-        # Checkouts whose repo no longer exists.
+        # Web copies whose repo no longer exists (not other people's .git).
         find "$WWW_ROOT" -mindepth 2 -type d -name .git -prune -print 2>/dev/null |
         while read -r g; do
             repo=${g%/.git}
             repo=${repo#"$WWW_ROOT"/}
-            [ -d "$base/$repo.git" ] || run "$repo"
+            [ -d "$base/$repo.git" ] || ! is_ours "$repo" || run "$repo"
         done
         ;;
     *)
