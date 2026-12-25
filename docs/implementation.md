@@ -61,7 +61,7 @@ build arg, default 45) with Fedora's `gitolite3`, `git-annex`,
 - [server/entrypoint.sh](../server/entrypoint.sh) runs as PID 1 under tini.
   On every start it:
   1. creates the `data/` folders and sshd host keys (first start), and
-     adjusts the `git` user to `GIT_UID`/`GIT_GID`;
+     adjusts the `git` user and the files' owner to `GIT_UID`/`GIT_GID`;
   2. writes `/etc/coo-dataserver.env`, the settings the hooks read
      (`WWW_ROOT`, `REPO_BASE`, `SHARE_DEFAULT`, `WEB_URL`, ...);
   3. installs our `.gitolite.rc` (unless `GITOLITE_MANAGE_RC=0`) and sets
@@ -70,7 +70,11 @@ build arg, default 45) with Fedora's `gitolite3`, `git-annex`,
      gitolite's sample config with ours ([gitolite.conf](../gitolite/gitolite.conf),
      [roles.conf](../gitolite/roles.conf)) once, by committing to the admin
      repo and running `gitolite push`. Later starts: plain `gitolite setup`,
-     which reinstalls hooks into every repo and rewrites `authorized_keys`;
+     which reinstalls hooks into every repo and rewrites `authorized_keys`.
+     `data/git/.coo-dataserver-conf-installed` marks the first start as
+     finished; without it, the next start repeats what's missing (and keeps
+     a config that is already ours). git lock files left in the admin repo
+     by a killed container are removed first;
   5. starts the periodic re-sync loop (`RESYNC_INTERVAL`) and sshd.
 - The image's version (from the git tag) is in the
   `org.opencontainers.image.version` label and the first log line

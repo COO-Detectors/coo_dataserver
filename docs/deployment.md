@@ -60,7 +60,9 @@ Only `compose.yaml` and `.env` are needed on the server (plus
 `server/Caddyfile` if you use Caddy). The server image comes from the
 release file; rclone (and Caddy) are pulled from Docker Hub. `ADMIN_KEY` is
 only read on the first
-start (when `data/git` is empty); later changes go through `ukm`.
+start (when `data/git` is empty); later changes go through `ukm`. If the
+first start is interrupted or stops with an error, fix the cause and start
+it again: it carries on.
 
 The web side listens on `127.0.0.1:8080` until you put HTTPS in front of it.
 
@@ -71,12 +73,13 @@ Put these in `.env` next to `compose.yaml` (or in the environment):
 | Variable | Default | Meaning |
 |---|---|---|
 | `IMAGE_TAG` | `latest` | server release to run, e.g. `0.2.0` or `0.1.0-alpha.3`. Always set it: `latest` only exists once there's a release that isn't a pre-release |
-| `ADMIN_KEY` / `ADMIN_KEY_FILE` | | admin public key (one line), used on first start only |
+| `ADMIN_KEY` | | admin public key (one line), used on first start only |
+| `ADMIN_KEY_FILE` | | instead of `ADMIN_KEY`: a file with that key. The path is the one inside the container, where `data/` is `/data`: copy the key to `data/admin.pub` and set `/data/admin.pub` |
 | `ADMIN_NAME` | `admin` | gitolite name for that key (lowercase letters, digits, `.`, `-`) |
 | `WEB_URL` | `https://DOMAIN` | public web address, with the port if not 443; shown in messages |
 | `SSH_PORT` | `2222` | published ssh port |
 | `WEB_BIND` / `WEB_PORT` | `127.0.0.1` / `8080` | where rclone's plain-HTTP port is published, for a reverse proxy on the same host. Never publish it beyond the host |
-| `GIT_UID` / `GIT_GID` | `1000` | owner of the files in `data/`, to match a host user |
+| `GIT_UID` / `GIT_GID` | `1000` | owner of the files in `data/`, to match a host user. Can be changed later: the next start changes the owner of everything, which takes a while with many files |
 | `SHARE_DEFAULT` | `true` | publish datasets on the web side unless a dataset is set otherwise |
 | `UNTRUST_NEW_COPIES` | `true` | mark copies the server hasn't been told to trust as untrusted, so only the server and deliberate full copies count (see the admin guide's "Copies and trust") |
 | `RESYNC_INTERVAL` | `600` | seconds between checks for changes no hook saw; `0` = off |

@@ -17,6 +17,7 @@ services:
     environment:
       ADMIN_NAME: ${ADMIN_NAME:-admin}
       ADMIN_KEY: ${ADMIN_KEY:-}          # only needed on first start
+      ADMIN_KEY_FILE: ${ADMIN_KEY_FILE:-}  # or: /data/admin.pub, for data/admin.pub
       DOMAIN: ${DOMAIN:-localhost}       # for the "HTTP only" message
       WEB_URL: ${WEB_URL:-}              # e.g. https://NAME:4443 (default https://DOMAIN)
       # Settings below can all be set in .env (see docs/deployment.md).

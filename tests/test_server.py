@@ -172,7 +172,10 @@ class Server:
             (self.tmp / "data" / d).mkdir(parents=True)
 
         self.admin = self.user("admin")
-        self.env = dict(os.environ, ADMIN_NAME="admin", ADMIN_KEY=self.admin.pub,
+        # the key from a file; FirstStartTest uses ADMIN_KEY
+        (self.tmp / "data" / "admin.pub").write_text(self.admin.pub)
+        self.env = dict(os.environ, ADMIN_NAME="admin", ADMIN_KEY="",
+                        ADMIN_KEY_FILE="/data/admin.pub",
                         DOMAIN="localhost", WEB_URL=WEB_URL,
                         WEB_PORT=str(self.web_port),
                         SSH_PORT=str(self.ssh_port),
@@ -289,6 +292,118 @@ def tearDownModule():
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# Stands in for gitolite in FirstStartTest: stops the first start at $FAIL_AT.
+GITOLITE_CUT_OFF = """#!/bin/sh
+real() { /usr/bin/gitolite "$@"; }
+admin=$HOME/repositories/gitolite-admin.git
+case "$FAIL_AT:$1" in
+    half-made:setup)            # folders, but no repository in them yet
+        mkdir -p "$admin" "$HOME/.gitolite/conf"
+        : > "$HOME/.gitolite/conf/gitolite.conf"; exit 9 ;;
+    after-setup:setup)          # gitolite's sample config
+        real "$@"; exit 9 ;;
+    killed-git:push)            # git's lock files left behind
+        touch "$admin/index.lock" "$HOME/.gitconfig.lock"; exit 9 ;;
+    after-push:push)            # our config is in, but not marked as done
+        real "$@"; exit 9 ;;
+esac
+real "$@"
+"""
+
+
+class FirstStartTest(unittest.TestCase):
+    """The server container on its own, with fresh data each time."""
+
+    def setUp(self):
+        self.data = Path(tempfile.mkdtemp(prefix="first-", dir=S.tmp))
+        self.name = f"{S.project}-{self.data.name}".lower()
+        self.port = free_port()
+        self.addCleanup(self.stop)
+
+    def podman_run(self, *options, key=None, **env):
+        env.setdefault("ADMIN_KEY", S.admin.pub if key is None else key)
+        args = [f"--env={k}={v}" for k, v in env.items()]
+        return run(["podman", "run", "--name", self.name,
+                    "-v", f"{self.data}:/data:z",
+                    "-p", f"127.0.0.1:{self.port}:22", *options, *args, IMAGE],
+                   check=False)
+
+    def stop(self):
+        run(["podman", "rm", "-f", "-t", "2", self.name], check=False)
+
+    def ssh(self, *command, input=None):
+        # Each fresh server has its own host key: don't remember any (ssh
+        # uses the first value given for an option).
+        ssh, *options = S.admin.ssh_cmd
+        return run([ssh, "-o", "UserKnownHostsFile=/dev/null", *options,
+                    "-p", str(self.port), "git@127.0.0.1", *command],
+                   check=False, input=input, env=S.admin.env)
+
+    def start(self, **env):
+        p = self.podman_run("-d", **env)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        try:
+            wait_for(lambda: "hello admin," in self.ssh("info").stdout, 40,
+                     "the admin to get in")
+        except AssertionError as e:
+            logs = run(["podman", "logs", self.name], check=False).stdout
+            raise AssertionError(f"{e}\nssh: {self.ssh('info').stdout}\n"
+                                 f"server: {logs}") from None
+
+    def test_interrupted_first_start(self):
+        fake = S.tmp / "gitolite-cut-off"
+        fake.write_text(GITOLITE_CUT_OFF)
+        fake.chmod(0o755)
+        for step in ("half-made", "after-setup", "killed-git", "after-push"):
+            with self.subTest(step=step):
+                self.stop()         # left over if the step before failed
+                self.data = Path(tempfile.mkdtemp(prefix="cut-", dir=S.tmp))
+                p = self.podman_run(
+                    "-v", f"{fake}:/usr/local/bin/gitolite:ro,z", FAIL_AT=step)
+                self.stop()
+                self.assertEqual(p.returncode, 9, p.stdout)
+                self.start()
+                # our config, not gitolite's sample
+                self.assertRegex(self.ssh("roles").stdout, r"creators\s+admin")
+                self.assertNotIn("testing", self.ssh("info").stdout)
+                self.stop()
+
+    def test_bad_admin_key_is_refused(self):
+        for key, message in (("", "set ADMIN_KEY"),
+                             ("ssh-ed25519 AAAA... you@laptop", "valid ssh")):
+            with self.subTest(key=key):
+                p = self.podman_run(key=key)
+                self.stop()
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(message, p.stdout)
+        p = self.podman_run(key="", ADMIN_KEY_FILE="/home/me/key.pub")
+        self.stop()
+        self.assertIn("path inside the container", p.stdout)
+        self.start()                # nothing is left behind by those
+
+    def test_changed_git_uid(self):
+        self.start()
+        self.ssh("roles", "add", "carol", "uploaders")
+        self.assertEqual(
+            self.ssh("htpasswd", input=WEB_PASSWORD + "\n").returncode, 0)
+        self.stop()
+        # as after a restore that missed the hidden marker file: the
+        # server's config must not be replaced by the initial one
+        run(["podman", "unshare", "rm",
+             str(self.data / "git" / ".coo-dataserver-conf-installed")])
+        self.start(GIT_UID="1234", GIT_GID="1234", key="")
+
+        def line():
+            return run(["podman", "exec", self.name, "cat",
+                        "/data/auth/htpasswd"]).stdout
+        before = line()
+        p = self.ssh("htpasswd", input=WEB_PASSWORD + "-new\n")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertTrue(line().startswith("admin:$2y$"))
+        self.assertNotEqual(line(), before)
+        self.assertRegex(self.ssh("roles").stdout, r"uploaders\s+admin carol")
 
 
 class ServerTest(unittest.TestCase):
