@@ -419,6 +419,60 @@ class ServerTest(unittest.TestCase):
         uuid = carol.git("config", "annex.uuid", cwd=d).stdout.strip()
         self.assertNotIn(uuid, S.server_git("run7", "show", "git-annex:uuid.log"))
 
+    def test_10b_pull_keeps_local_edits(self):
+        """pull gets updates without committing or losing local edits."""
+        carol, alice = S.users["carol"], S.users["alice"]
+        theirs, mine = carol.path("run7"), alice.path("run7")
+        head = "log", "--format=%s", "origin/main..HEAD"
+        (mine / "carol.txt").write_text("alice's edit\n")
+        (mine / "local.txt").write_text("not sent yet\n")
+        (theirs / "d.txt").write_text("d\n")
+        carol.tdata("-C", "run7", "update", "-m", "d")
+        alice.tdata("-C", "run7", "pull")
+        self.assertEqual((mine / "d.txt").read_text(), "d\n")
+        self.assertEqual((mine / "carol.txt").read_text(), "alice's edit\n")
+        self.assertEqual(alice.git(*head, cwd=mine).stdout.strip(), "")
+        out = alice.tdata("-C", "run7", "status").stdout
+        self.assertIn("M carol.txt", out)
+        self.assertIn("?? local.txt", out)
+        # the same file changed on both sides: stop, and keep the edit
+        (theirs / "carol.txt").write_text("calibration 2\n")
+        carol.tdata("-C", "run7", "update", "-m", "2")
+        p = alice.tdata("-C", "run7", "pull", check=False)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("You have local changes", p.stdout)
+        self.assertEqual((mine / "carol.txt").read_text(), "alice's edit\n")
+        alice.git("checkout", "carol.txt", cwd=mine)
+        alice.tdata("-C", "run7", "pull")
+        self.assertEqual((mine / "carol.txt").read_text(), "calibration 2\n")
+        # committed by hand, not sent: status says so until it's sent
+        alice.git("add", "local.txt", cwd=mine)
+        alice.git("commit", "-qm", "by hand", cwd=mine)
+        self.assertIn("not on the server: 1 change",
+                      alice.tdata("-C", "run7", "status").stdout)
+        alice.tdata("-C", "run7", "update")
+        self.assertIn("no local changes",
+                      alice.tdata("-C", "run7", "status").stdout)
+
+    def test_10c_drop_and_get_in_a_subfolder(self):
+        alice = S.users["alice"]
+        d = alice.path("run7")
+        sub = d / "sub"
+        sub.mkdir()
+        data = os.urandom(100_000)
+        (sub / "x.bin").write_bytes(data)
+        alice.tdata("-C", "run7", "update", "-m", "sub")
+        alice.tdata("drop", ".", cwd=sub)
+        self.assertFalse((sub / "x.bin").exists())      # a broken link now
+        self.assertTrue((d / "big.bin").exists())
+        alice.tdata("get", "x.bin", cwd=sub)
+        self.assertEqual((sub / "x.bin").read_bytes(), data)
+
+    def test_10d_connection_errors_are_shown(self):
+        p = S.user("mallory").tdata("list", check=False)   # key not added
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("Permission denied", p.stdout)
+
     def test_11_roles_del_revokes_upload(self):
         carol = S.users["carol"]
         S.admin.ssh("roles", "del", "carol", "uploaders")

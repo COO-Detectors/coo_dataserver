@@ -82,8 +82,11 @@ class Runner:
         except FileNotFoundError:
             raise TdataError(f"'{args[0]}' is not installed or not on PATH")
         if input is not None:
-            proc.stdin.write(input)
-            proc.stdin.close()
+            try:
+                with proc.stdin:
+                    proc.stdin.write(input)
+            except OSError:
+                pass      # it stopped before reading; its message says why
         lines = []
         with proc.stdout:
             for line in proc.stdout:
@@ -96,7 +99,11 @@ class Runner:
             if capture and not quiet:
                 for line in lines[-20:]:
                     self.out("  " + line)
-            raise TdataError(f"command failed ({rc}): {' '.join(args[:3])} ...")
+            error = f"command failed ({rc}): {' '.join(args[:3])} ..."
+            if quiet:       # nothing was shown, so say here what went wrong
+                error = "\n  ".join(
+                    [error] + [x for x in lines if x.strip()][-8:])
+            raise TdataError(error)
         return "\n".join(lines) if capture else rc
 
     def git(self, *args, cwd=None, **kw):
@@ -178,6 +185,8 @@ class Tdata:
 
     def dataset_dir(self, folder):
         folder = Path(folder or ".").resolve()
+        if not folder.is_dir():
+            raise TdataError(f"there is no folder {folder}")
         top = self.r.git("rev-parse", "--show-toplevel", cwd=folder,
                          capture=True, quiet=True, check=False)
         top = top.strip().splitlines()[-1] if top.strip() else ""
@@ -505,11 +514,45 @@ class Tdata:
                               check=False).strip()
         if not wanted:
             self.r.annex("wanted", ".", "anything", cwd=d)
-        self.r.annex("sync", "--no-push", "--no-content", "origin", cwd=d)
+        # --no-commit: getting updates must not record your own changes;
+        # that's what 'update' does.
+        try:
+            self.r.annex("sync", "--no-commit", "--no-push", "--no-content",
+                         "origin", cwd=d)
+        except TdataError as e:
+            if not self._changes(d):
+                raise
+            raise TdataError(
+                f"{e}\nYou have local changes; they are untouched. If the "
+                "messages say they would be overwritten, the same files also "
+                "changed on the server: send yours with 'tdata update', or "
+                "move them out of the folder, then pull again") from e
         self.r.annex("get", "--auto", "--from", "origin", ".", cwd=d)
         if self.r.config(FULL_COPY_KEY, cwd=d) == "true":
             self._report(d)
         self.r.out("done: up to date with the server")
+
+    def _changes(self, d):
+        """Local changes that aren't committed, as 'git status' lines."""
+        out = self.r.git("status", "--short", cwd=d, capture=True, quiet=True)
+        return [x for x in out.splitlines() if x.strip()]
+
+    def _unsent(self, d):
+        """Number of commits made here that the server doesn't have (as of
+        the last contact with it)."""
+        branch = self.r.git("symbolic-ref", "--short", "HEAD", cwd=d,
+                            capture=True, quiet=True, check=False).strip()
+        # adjusted/main(unlocked), on Windows, stands for main
+        m = re.fullmatch(r"adjusted/(.+)\(\w+\)", branch)
+        if m:
+            branch = m.group(1)
+        # Merges and git-annex's own commits aren't anybody's changes. The
+        # prefix tells commits from an error message (no such branch).
+        out = self.r.git("log", "--no-merges", "--format=commit:%s",
+                         f"refs/remotes/origin/{branch}..HEAD", "--", cwd=d,
+                         capture=True, quiet=True, check=False)
+        return len([x for x in out.splitlines() if x.startswith("commit:")
+                    and x != "commit:git-annex adjusted branch"])
 
     def update(self, folder=None, message=None):
         d = self.dataset_dir(folder)
@@ -524,14 +567,18 @@ class Tdata:
         self._send(d)
         self.r.out("done: your changes are on the server")
 
+    # get and drop run in the folder you're in (or gave with -C), not the
+    # top of the dataset, so paths mean what they mean in any other command.
+
     def get(self, paths, folder=None):
-        d = self.dataset_dir(folder)
-        self.r.annex("get", "--from", "origin", *paths, cwd=d)
+        self.dataset_dir(folder)
+        self.r.annex("get", "--from", "origin", *paths,
+                     cwd=Path(folder or ".").resolve())
 
     def drop(self, paths, folder=None):
-        d = self.dataset_dir(folder)
+        self.dataset_dir(folder)
         # git-annex refuses unless the server holds a copy.
-        self.r.annex("drop", *paths, cwd=d)
+        self.r.annex("drop", *paths, cwd=Path(folder or ".").resolve())
 
     def status(self, folder=None):
         d = self.dataset_dir(folder)
@@ -550,16 +597,20 @@ class Tdata:
             self.r.out("this copy:      full copy, counted as a backup")
         elif self.r.config("annex.private", cwd=d) == "true":
             self.r.out("this copy:      checkout, not counted as a backup")
-        changes = self.r.git("status", "--short", cwd=d, capture=True,
-                             quiet=True)
+        changes = self._changes(d)
+        unsent = self._unsent(d)
         missing = self.r.annex("find", "--not", "--in=here", cwd=d,
                                capture=True, quiet=True, check=False)
         n_missing = len([x for x in missing.splitlines() if x.strip()])
-        if changes.strip():
+        if changes:
             self.r.out("changed files (send them with 'update'):")
-            for line in changes.splitlines():
+            for line in changes:
                 self.r.out("  " + line)
-        else:
+        if unsent:
+            self.r.out(f"committed here but not on the server: {unsent} "
+                       f"change{'' if unsent == 1 else 's'} (send with "
+                       "'update')")
+        if not changes and not unsent:
             self.r.out("no local changes")
         self.r.out(f"files not downloaded here: {n_missing}"
                    + (" (use 'get' or 'pull')" if n_missing else ""))
