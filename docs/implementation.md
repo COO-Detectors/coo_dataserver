@@ -54,6 +54,10 @@ build arg, default 45) with Fedora's `gitolite3`, `git-annex`,
 - gitolite's `htpasswd` command is downloaded from the same release with one
   change: MD5 (`-mb`) becomes bcrypt (`-Bb`). The build fails if upstream's
   line ever changes, so the patch can't silently not apply.
+- gitolite's `git-annex-shell` wrapper is patched the same way, to pass
+  git-annex the repo's full folder name (`run1.git`, not `run1`). Otherwise
+  creating `run1/calib` makes a folder `run1` that hides `run1.git` from
+  git-annex.
 - [server/entrypoint.sh](../server/entrypoint.sh) runs as PID 1 under tini.
   On every start it:
   1. creates the `data/` folders and sshd host keys (first start), and
@@ -163,8 +167,16 @@ step with each bare repo:
   are dropped from the web copy (`git annex unused` / `dropunused`). The
   bare repo keeps every version.
 - **Orphans:** `all` removes web copies of repos that were deleted or set to
-  `httpshare.enabled = false`. Folders without `.git` (HTTP-only folders)
-  are never touched.
+  `httpshare.enabled = false`.
+- **Only its own folders:** the worker changes or removes a folder only if
+  its `.git` has the bare repo of the same name as `origin`. Everything else
+  in `data/www` is left alone, including HTTP-only folders that contain a git
+  repository or have the same name as a dataset. If such a folder is in the
+  way of a shared dataset, the log says so and the dataset isn't published.
+- **Nested names:** datasets `run1` and `run1/calib` can both exist; the
+  second one's web copy sits inside the first one's folder, and refreshing
+  or removing one leaves the other. If `run1` also has its own `calib`
+  folder, the two clash on the web (the datasets themselves are fine).
 - Refreshes of one repo are serialised with `flock`; triggers that arrive
   during a refresh are merged into one more pass.
 - Log: `data/git/.annex-checkout/log`.
@@ -195,7 +207,9 @@ the git push, so this doesn't happen with it.
 A folder in `data/www` without `.git` is served like a dataset but isn't
 one. The `HttpOnly` trigger stops `git clone`/`push`, `tdata checkout` and
 git-annex on that name with `'NAME' is served over HTTPS only ... WEB_URL/NAME/`,
-which also stops anyone creating a dataset with that name. The `web-only`
+which also stops anyone creating a dataset with that name. (If a dataset of
+that name already exists, e.g. one not shared on the web, the trigger lets
+it through.) The `web-only`
 command lists them for `tdata list`. A top-level folder that only groups
 datasets (`group/` holding `group/run1`) isn't listed, but cloning `group`
 still gets the message.

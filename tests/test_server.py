@@ -214,6 +214,13 @@ class Server:
         return self.exec("git", "-C", f"/data/git/repositories/{repo}.git",
                          *args).stdout
 
+    def annex_reachable(self, user, repo):
+        """Can this user reach the dataset's git-annex side over ssh?"""
+        uuid = self.server_git(repo, "config", "annex.uuid").strip()
+        out = user.ssh(f"git-annex-shell 'configlist' '/{repo}'",
+                       check=False).stdout
+        return bool(uuid) and f"annex.uuid={uuid}" in out
+
     def trust(self, repo):
         """{uuid: level} from the server's trust.log: 0 = untrusted,
         ? = semitrusted, 1 = trusted, X = dead (latest entry wins)."""
@@ -531,6 +538,48 @@ class ServerTest(unittest.TestCase):
         wait_for(lambda: S.web("/photos/a.txt")[1] == b"hi\n", 40,
                  "photos/a.txt on the web")
 
+    def test_17b_web_copies_leave_other_data_alone(self):
+        """The worker only touches web copies it made (details are in
+        test_annex_checkout.py; this is the real setup)."""
+        alice = S.users["alice"]
+
+        def resync():
+            S.exec("annex-checkout", "all", "--force")
+
+        def text(path):
+            return S.exec("cat", f"/data/www/{path}", check=False).stdout
+
+        # a git repository inside a plain folder
+        S.exec("sh", "-c", "mkdir -p /data/www/photos/code && "
+                           "cd /data/www/photos/code && git init -q && "
+                           "echo keep > data.txt")
+        # a dataset inside another one's name
+        d = alice.path("calib")
+        d.mkdir()
+        (d / "c.txt").write_text("calib\n")
+        alice.tdata("create", "run7/calib", "calib")
+        wait_for(lambda: text("run7/calib/c.txt") == "calib\n", 60,
+                 "the nested dataset's web copy")
+        # both stay reachable for git-annex, not just for git
+        self.assertTrue(S.annex_reachable(alice, "run7"))
+        self.assertTrue(S.annex_reachable(alice, "run7/calib"))
+        resync()
+        self.assertEqual(text("photos/code/data.txt"), "keep\n")
+        self.assertEqual(text("run7/calib/c.txt"), "calib\n")
+        self.assertEqual(text("run7/notes.txt"), "cosmic run 7\n")
+
+        # a plain folder named like a dataset that isn't shared
+        S.server_git("Old_Run_1", "config", "httpshare.enabled", "false")
+        wait_for(lambda: resync() or S.exec(
+            "test", "-e", "/data/www/Old_Run_1", check=False).returncode, 60,
+            "the web copy to go away")
+        S.exec("sh", "-c", "mkdir /data/www/Old_Run_1 && "
+                           "echo keep > /data/www/Old_Run_1/a.txt")
+        resync()
+        self.assertEqual(text("Old_Run_1/a.txt"), "keep\n")
+        alice.git("ls-remote",          # the dataset itself still works
+                  f"ssh://git@localhost:{S.ssh_port}/Old_Run_1")
+
     # ---- GUI (needs Xvfb and Tkinter) ----
 
     def test_18_gui_greys_buttons(self):
@@ -624,6 +673,9 @@ class TrustTest(unittest.TestCase):
         alice = S.users["alice"]             # owns run7
         d = alice.path("run7")
         key = alice.git("annex", "lookupkey", "big.bin", cwd=d).stdout.strip()
+        # so that the drop below fails because it's refused, not because
+        # the server can't be reached
+        self.assertTrue(S.annex_reachable(alice, "run7"))
         p = alice.git("annex", "drop", "--from", "origin", "--force", "big.bin",
                       cwd=d, check=False)
         self.assertNotEqual(p.returncode, 0)
