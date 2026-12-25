@@ -247,7 +247,14 @@ Design points:
 - **`.gitattributes`** written by `create`: `* -text` (no line-ending
   conversion; Git for Windows' `core.autocrlf` would otherwise change small
   files), `annex.largefiles=largerthan=64kb`, and `.gitattributes` itself
-  kept in git.
+  kept in git. Later lines win, so in an existing file the size rule goes
+  first (the folder's own `annex.largefiles` rules override it) and
+  `* -text` last (it overrides e.g. `* text=auto`).
+- **`create` can continue.** It sets `tdata.creating=true` in the dataset's
+  git config while it runs; if that's still there, `create` repeats the
+  steps that weren't finished. An existing name is refused, unless the
+  dataset on the server is empty or shares history with the folder, i.e. an
+  earlier try already pushed it.
 - **What to download.** `checkout` sets `git annex wanted . anything` (or
   `present` with `--no-data`); `pull` then runs `git annex get --auto`.
 - **Only `update` and `create` commit.** `pull` syncs with `--no-commit`

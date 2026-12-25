@@ -46,7 +46,8 @@ class FakeRunner(Runner):
 
     def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
                  web_only="", refs=("HEAD",), missing="100\n200\n",
-                 branch="main", log="", changes=""):
+                 branch="main", log="", changes="", origin_refs="",
+                 merge_base="", fail=()):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
         self.calls = []
@@ -62,6 +63,9 @@ class FakeRunner(Runner):
         self.branch = branch
         self.log = log                   # 'git log' of commits not sent
         self.changes = changes           # 'git status --short'
+        self.origin_refs = origin_refs   # what 'git fetch' found
+        self.merge_base = merge_base     # history shared with the server
+        self.fail = tuple(fail)          # a command that fails
         self.missing = missing           # 'annex find --not --in=here' sizes
 
     def _out(self, line):
@@ -83,6 +87,8 @@ class FakeRunner(Runner):
         self.calls.append((args, input))
         self.cwds.append(cwd)
         result = ""
+        if self.fail and tuple(args[:len(self.fail)]) == self.fail:
+            raise TdataError("connection lost")
         if args[:2] == ["git", "config"] and "--get" in args:
             value = self.cfg.get(args[-1])
             if value is None:
@@ -94,6 +100,10 @@ class FakeRunner(Runner):
             result = self.missing
         elif args[:2] == ["git", "symbolic-ref"] and "--short" in args:
             result = self.branch
+        elif args[:2] == ["git", "for-each-ref"]:
+            result = self.origin_refs
+        elif args[:2] == ["git", "merge-base"]:
+            result = self.merge_base
         elif args[:2] == ["git", "log"]:
             result = self.log
         elif args[:2] == ["git", "status"]:
@@ -302,6 +312,150 @@ class TestCreate(WithTools):
         self.assertFalse((target / ".gitattributes").exists())
         self.assertIsNotNone(td.create("new", target, confirm=lambda w: True))
         self.assertGreaterEqual(r.ran("git", "push"), 0)
+
+    # ---- names that are taken ----
+
+    def test_existing_dataset_is_refused(self):
+        for name in ("run42", "beam/run7", "run42.git"):
+            with self.subTest(name=name):
+                td, r = make()
+                target = self.tmp / "new"
+                with self.assertRaisesRegex(TdataError, "already is a dataset"):
+                    td.create(name, target)
+                self.assertFalse(target.exists())       # nothing touched
+                self.assertEqual(r.ran("git", "init"), -1)
+
+    def test_web_only_name_is_refused(self):
+        td, r = make(web_only="photos\thttps://example.org/photos/\n")
+        with self.assertRaisesRegex(TdataError, "https://example.org/photos/"):
+            td.create("photos", self.tmp / "new")
+        self.assertEqual(r.ran("git", "init"), -1)
+
+    # ---- continuing after an interruption ----
+
+    def interrupted(self, origin=None, **kw):
+        """A folder where 'create' stopped, and a client to continue it."""
+        target = self.tmp / "new"
+        (target / ".git").mkdir(parents=True, exist_ok=True)
+        config = {"tdata.creating": "true"}
+        if origin:
+            config["remote.origin.url"] = (
+                f"ssh://git@data.example.org:2222/{origin}")
+        return target, *make(config=config, **kw)
+
+    def test_other_repositories_are_refused(self):
+        target, td, r = self.interrupted()
+        del r.cfg["tdata.creating"]
+        with self.assertRaisesRegex(TdataError, "already a git repository"):
+            td.create("new", target)
+
+    def test_marked_while_running(self):
+        td, r = make(fail=("git", "annex", "copy"))
+        with self.assertRaises(TdataError) as e:
+            td.create("new", self.tmp / "new")
+        self.assertIn("connection lost", str(e.exception))
+        self.assertIn("run the same 'tdata create' again", str(e.exception))
+        self.assertGreater(r.ran("git", "config", "tdata.creating", "true"), 0)
+        unset = ("git", "config", "--unset", "tdata.creating")
+        self.assertEqual(r.ran(*unset), -1)
+        td, r = make()
+        td.create("new", self.tmp / "new")
+        self.assertGreater(r.ran(*unset), r.ran("git", "annex", "sync"))
+
+    def test_continue_before_the_first_commit(self):
+        target, td, r = self.interrupted(refs=[])
+        td.create("new", target)
+        self.assertEqual(r.ran("git", "init"), -1)
+        self.assertGreaterEqual(r.ran("git", "annex", "init"), 0)
+        self.assertGreaterEqual(r.ran("git", "push"), 0)
+
+    def test_continue_before_the_push(self):
+        target, td, r = self.interrupted(origin="new")
+        td.create("new", target)
+        # set-up isn't repeated once there's a commit
+        self.assertEqual(r.ran("git", "annex", "init"), -1)
+        self.assertEqual(r.ran("git", "remote", "add"), -1)
+        self.assertGreaterEqual(r.ran("git", "push"), 0)
+
+    def test_continue_the_upload(self):
+        target, td, r = self.interrupted(
+            origin="run42", origin_refs="refs/remotes/origin/main",
+            merge_base="a" * 40)
+        td.create("run42", target)
+        self.assertEqual(r.ran("git", "push"), -1)     # already there
+        self.assertGreaterEqual(r.ran("git", "annex", "copy"), 0)
+
+    def test_continue_with_an_empty_dataset_on_the_server(self):
+        target, td, r = self.interrupted(origin="run42")
+        td.create("run42", target)
+        self.assertGreaterEqual(r.ran("git", "push"), 0)
+
+    def test_somebody_else_took_the_name(self):
+        for kw in (dict(origin="run42", merge_base="",
+                        origin_refs="refs/remotes/origin/main"),
+                   dict(refs=[])):                    # not even committed
+            with self.subTest(**kw):
+                target, td, r = self.interrupted(**kw)
+                with self.assertRaisesRegex(TdataError, "already is a dataset"):
+                    td.create("run42", target)
+                self.assertEqual(r.ran("git", "push"), -1)
+                td.create("other", target)            # a free name is fine
+                self.assertGreaterEqual(r.ran("git", "push"), 0)
+
+    def test_cannot_change_the_name_after_the_push(self):
+        target, td, r = self.interrupted(
+            origin="run42", origin_refs="refs/remotes/origin/main",
+            merge_base="a" * 40)
+        with self.assertRaisesRegex(TdataError, "tdata create run42"):
+            td.create("other", target)
+        self.assertEqual(r.ran("git", "push"), -1)
+
+    def test_update_and_status_know_about_it(self):
+        target, td, r = self.interrupted(origin="new", toplevel=self.tmp)
+        r.cfg["annex.uuid"] = "u"
+        with self.assertRaisesRegex(TdataError, "tdata create"):
+            td.update(target)
+        td.status(target)
+        self.assertIn("not completely on the server", r.output())
+        r.cfg["remote.origin.url"] = "ssh://git@data.example.org:2222/run42"
+        td.update(target)
+        self.assertGreater(r.ran("git", "config", "--unset", "tdata.creating"),
+                           r.ran("git", "annex", "sync"))
+
+    # ---- .gitattributes ----
+
+    def test_existing_gitattributes_gets_our_rules(self):
+        target = self.tmp / "new"
+        (target / "sub").mkdir(parents=True)
+        (target / "sub" / ".gitattributes").write_text("* text\n")
+        ga = target / ".gitattributes"
+        # with a byte order mark, and no newline at the end
+        ga.write_bytes(b"\xef\xbb\xbf* text=auto\n*.csv annex.largefiles=nothing")
+        td, r = make()
+        td.create("new", target)
+        self.assertEqual(ga.read_text().splitlines(), [
+            "* annex.largefiles=largerthan=64kb",      # first: theirs wins
+            "* text=auto",
+            "*.csv annex.largefiles=nothing",
+            "* -text",                                 # last: ours wins
+            ".gitattributes annex.largefiles=nothing"])
+        self.assertIn("added tdata's rules", r.output())
+        self.assertIn(str(Path("sub") / ".gitattributes"), r.output())
+        # not added twice
+        again = core.with_our_attributes(ga.read_bytes())
+        self.assertEqual(again, ga.read_bytes())
+
+    def test_own_gitattributes_is_left_alone(self):
+        ours = core.with_our_attributes(b"")
+        self.assertEqual(core.with_our_attributes(ours), ours)
+
+    def test_odd_gitattributes_is_refused(self):
+        target = self.tmp / "new"
+        (target / ".gitattributes").mkdir(parents=True)
+        td, r = make()
+        with self.assertRaisesRegex(TdataError, "ordinary file"):
+            td.create("new", target)
+        self.assertEqual(r.ran("git", "init"), -1)
 
     def test_needs_identity(self):
         td, r = make(config={"user.name": None})
