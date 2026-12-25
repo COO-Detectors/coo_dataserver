@@ -208,6 +208,10 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   repository or share a name with an unshared dataset, and nested datasets;
 - links in a dataset can't expose the web password file, system files or
   another dataset's `.git`; files committed unlocked are served;
+- `tdata create` refuses a name that exists, continues after being cut off at
+  several steps, and adds its rules to an existing `.gitattributes`;
+- `tdata create` and `tdata update` refuse a folder with another git
+  repository inside, unless it's ignored;
 - a creator's mistyped checkout doesn't create a dataset;
 - HTTP-only folders: clone/checkout/push get the HTTPS-only message;
   `tdata list` shows "web only";

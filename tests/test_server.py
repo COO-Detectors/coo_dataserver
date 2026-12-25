@@ -498,6 +498,111 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(S.trust("run7").get(orig), "0")
         self.assertIn("* -text", alice.path("run7", ".gitattributes").read_text())
 
+    def test_07b_create_refuses_existing_datasets(self):
+        alice = S.users["alice"]
+        d = alice.path("other")
+        d.mkdir()
+        (d / "x.txt").write_text("x\n")
+        p = alice.tdata("create", "run7", "other", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("there already is a dataset 'run7'", p.stdout)
+        self.assertEqual([x.name for x in d.iterdir()], ["x.txt"])
+
+    def test_07c_interrupted_create_continues(self):
+        """Cut 'tdata create' off at several steps, then run it again."""
+        alice = S.users["alice"]
+        # a git-annex that fails at one command, found before the real one
+        bin_ = S.tmp / "bin"
+        bin_.mkdir()
+        fake = bin_ / "git-annex"
+        fake.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = "$FAIL_AT" ] && { echo "cut off"; exit 1; }\n'
+            f'exec {shlex.quote(shutil.which("git-annex"))} "$@"\n')
+        fake.chmod(0o755)
+        for step in ("wanted", "add", "copy", "sync"):
+            with self.subTest(step=step):
+                name = f"cut-{step}"
+                d = alice.path(name)
+                d.mkdir()
+                (d / "big.bin").write_bytes(os.urandom(200_000))
+                (d / "small.txt").write_text("small\n")
+                want = sha(d / "big.bin")
+                p = run([sys.executable, "-m", "tdata", "create", name],
+                        cwd=alice.home, check=False,
+                        env=dict(alice.env, FAIL_AT=step,
+                                 PATH=f"{bin_}:{os.environ['PATH']}"))
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("cut off", p.stdout)
+                self.assertIn("run the same 'tdata create' again", p.stdout)
+                self.assertIn("'tdata create' was interrupted",
+                              alice.tdata("-C", name, "status").stdout)
+                alice.tdata("create", name)
+                self.assertNotIn("interrupted",
+                                 alice.tdata("-C", name, "status").stdout)
+                S.users["bob"].tdata("checkout", name)
+                b = S.users["bob"].path(name)
+                self.assertEqual(sha(b / "big.bin"), want)
+                self.assertEqual((b / "small.txt").read_text(), "small\n")
+                # done: a second create is refused again
+                p = alice.tdata("create", name, check=False)
+                self.assertIn("already a git repository", p.stdout)
+
+    def test_07d_create_with_its_own_gitattributes(self):
+        alice = S.users["alice"]
+        d = alice.path("attrs")
+        d.mkdir()
+        (d / ".gitattributes").write_text(
+            "* text=auto\n*.csv annex.largefiles=nothing\n")
+        (d / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+        (d / "big.csv").write_bytes(b"1,2,3\n" * 20_000)
+        (d / "big.bin").write_bytes(os.urandom(100_000))
+        alice.tdata("create", "attrs")
+        # byte for byte, although the folder asked for text=auto
+        self.assertEqual(S.server_git("attrs", "cat-file", "-s",
+                                      "main:crlf.txt").strip(), "10")
+        # the folder's own size rule still counts; ours covers the rest
+        self.assertEqual(S.server_git("attrs", "cat-file", "-s",
+                                      "main:big.csv").strip(), "120000")
+        self.assertLess(int(S.server_git("attrs", "cat-file", "-s",
+                                         "main:big.bin")), 1000)
+
+    def test_07e_repositories_inside_the_folder(self):
+        """git stores only a pointer to a repository inside another one;
+        create and update must not claim its files were sent."""
+        alice = S.users["alice"]
+        d = alice.path("outer")
+
+        def inner(name):
+            (d / name).mkdir(parents=True)
+            (d / name / "f.txt").write_text("f\n")
+            alice.git("init", "-q", cwd=d / name)
+            alice.git("add", ".", cwd=d / name)
+            alice.git("commit", "-q", "-m", "x", cwd=d / name)
+
+        inner("sub/my code")
+        p = alice.tdata("create", "outer", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("sub/my code", p.stdout)
+        self.assertEqual([x.name for x in d.iterdir()], ["sub"])
+        # left out on purpose: fine
+        (d / ".gitignore").write_text("my code/\n")
+        alice.tdata("create", "outer")
+        self.assertNotIn("my code", S.server_git(
+            "outer", "ls-tree", "-r", "--name-only", "main"))
+        # one that turns up later
+        inner("later")
+        (d / "new.txt").write_text("new\n")
+        p = alice.tdata("-C", "outer", "update", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertRegex(p.stdout, r"(?m)^  later$")
+        self.assertIn("?? new.txt", alice.git("status", "--short",
+                                              cwd=d).stdout)
+        (d / "later").rename(alice.path("later-moved"))
+        alice.tdata("-C", "outer", "update")
+        self.assertIn("new.txt", S.server_git(
+            "outer", "ls-tree", "-r", "--name-only", "main"))
+
     def test_08_checkout_is_private_and_untrusted(self):
         bob = S.users["bob"]
         bob.tdata("checkout", "run7")

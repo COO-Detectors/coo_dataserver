@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,10 +27,39 @@ BRANCH = "main"
 ASK_KEY = "tdata.askbeforedownload"
 # git config (in the dataset) marking a full copy: 'pull' reports back.
 FULL_COPY_KEY = "tdata.fullcopy"
+# git config (in the dataset) set while 'create' is running. Still there
+# afterwards: it was interrupted, and running it again continues.
+CREATING_KEY = "tdata.creating"
+
+# The rules 'create' puts in .gitattributes. -text: store every file byte
+# for byte. Without it, Git for Windows (core.autocrlf=true) turns LF into
+# CRLF in small files kept in git, so copies differ between systems.
+ATTR_BYTES = "* -text"
+ATTR_SIZE = f"* annex.largefiles={LARGEFILES}"
+ATTR_SELF = ".gitattributes annex.largefiles=nothing"
 
 
 class TdataError(Exception):
     pass
+
+
+def with_our_attributes(old):
+    """Contents for .gitattributes (bytes) with our rules added to old.
+
+    Later lines win: our size rule goes first, so the folder's own
+    annex.largefiles rules still count, and "* -text" goes last, so nothing
+    before it (often "* text=auto") can change line endings.
+    """
+    old = old.removeprefix(b"\xef\xbb\xbf")       # only valid at the start
+    size, exact, own = (x.encode() for x in (ATTR_SIZE, ATTR_BYTES, ATTR_SELF))
+    have = [x.strip() for x in old.splitlines()]
+    if all(x in have for x in (size, exact, own)):
+        return old
+    if not old.strip():
+        return b"\n".join((exact, size, own, b""))
+    if not old.endswith(b"\n"):
+        old += b"\n"
+    return size + b"\n" + old + exact + b"\n" + own + b"\n"
 
 
 def human_size(n):
@@ -212,6 +242,38 @@ class Tdata:
 
     # ---- helpers ----
 
+    def _has(self, d, ref):
+        """Does this commit or branch exist here?"""
+        return bool(self.r.git("rev-parse", "-q", "--verify", ref, cwd=d,
+                               capture=True, quiet=True, check=False).strip())
+
+    def _check_nested(self, d, repo=True):
+        """Stop if d holds other git repositories: git would record only a
+        pointer to them, and their files would never reach the server.
+        Ignored ones, and pointers already in the dataset, are fine."""
+        with tempfile.TemporaryDirectory() as tmp:
+            git = ["git"]
+            if not repo:        # let git look without changing the folder
+                t = Path(tmp) / ".git"
+                self.r.run(["git", f"--git-dir={t}", "init", "-q"], cwd=tmp,
+                           capture=True, quiet=True)
+                git += [f"--git-dir={t}", f"--work-tree={d}"]
+            # git doesn't look into them: it lists each as "NAME/"
+            out = self.r.run(git + ["ls-files", "-z", "--others",
+                                    "--exclude-standard"], cwd=d,
+                             capture=True, quiet=True)
+        nested = [x.rstrip("/") for x in out.split("\0") if x.endswith("/")]
+        if nested:
+            shown = nested[:10]
+            if len(nested) > 10:
+                shown.append(f"... and {len(nested) - 10} more")
+            raise TdataError(
+                "these subfolders are git repositories (or datasets) of "
+                "their own, so their files would not be sent:\n  "
+                + "\n  ".join(shown) +
+                "\nMove them out of the folder, or list them in .gitignore "
+                "to leave them out. Nothing was changed")
+
     def _commit_all(self, d, message):
         self.r.annex("add", ".", cwd=d)          # large files -> annex
         self.r.git("add", "-A", ".", cwd=d)      # small files, deletions
@@ -331,66 +393,167 @@ class Tdata:
             self.r.out(f"  {'read/write' if 'W' in perm else 'read only':<10}  {shown}")
         if not names:
             self.r.out("  (no datasets you can read)")
-        # Plain folders served over HTTPS only (not datasets). Older servers
-        # don't have the command; then there's simply nothing to show.
-        web = self.r.run(self._ssh("web-only"), capture=True, quiet=True,
-                         check=False)
-        for line in web.splitlines():
-            if "\t" in line:
-                name, url = line.split("\t", 1)
-                self.r.out(f"  {'web only':<10}  {name}   ({url})")
+        for name, url in self._web_only().items():
+            self.r.out(f"  {'web only':<10}  {name}   ({url})")
         return names
 
+    def _web_only(self):
+        """{name: address} of plain folders served over HTTPS only (not
+        datasets). Older servers don't have the command: then it's empty."""
+        web = self.r.run(self._ssh("web-only"), capture=True, quiet=True,
+                         check=False)
+        return dict(x.split("\t", 1) for x in web.splitlines() if "\t" in x)
+
     def create(self, name, folder=None, message=None, confirm=None):
-        """Publish a folder as a new dataset. If confirm is given, it's
-        called with a description of the folder first; nothing is changed
-        unless it returns true. Returns the folder, or None if refused."""
+        """Publish a folder as a new dataset, or continue if an earlier
+        'create' in it was interrupted. If confirm is given, it's called
+        with a description of the folder first; nothing is changed unless
+        it returns true. Returns the folder, or None if refused."""
         self.check_tools()
         url = self.url(name)
         d = Path(folder or Path(name).name).resolve()
-        if (d / ".git").exists():
+        resuming = (d / ".git").exists()
+        if resuming and not self._creating(d):
             raise TdataError(f"{d} is already a git repository")
+        ga = d / ".gitattributes"
+        if ga.is_symlink() or (ga.exists() and not ga.is_file()):
+            raise TdataError(f"{ga} must be an ordinary file (git ignores "
+                             "links here); replace or remove it first")
         self.check_identity()
-        user, can_create, _ = self.rights()
+        user, can_create, repos = self.rights()
         if not can_create:
             raise TdataError(
                 f"'{user}' may not create datasets; ask an admin to run "
                 f"'ssh git@SERVER roles add {user} creators'")
+        published = self._check_new_name(name, d, repos, resuming)
+        if d.is_dir():
+            self._check_nested(d, repo=resuming)
         if confirm is not None:
             size, files = folder_size(d)
-            if not confirm(f"This makes a new dataset '{name}' from "
+            what = ("This continues an interrupted 'create' of" if resuming
+                    else "This makes a new")
+            if not confirm(f"{what} dataset '{name}' from "
                            f"everything in\n{d}\n({files} file"
                            f"{'' if files == 1 else 's'}, {human_size(size)}) "
                            f"and uploads it."):
                 self.r.out("cancelled; nothing was changed")
                 return None
-        d.mkdir(parents=True, exist_ok=True)
-        self.r.out(f"creating dataset {name} from {d}")
-        self.r.git("init", "-q", cwd=d)
-        self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
-        # The description is stored on the server; without one git-annex
-        # uses user@hostname:path, which leaks local account details.
-        self.r.annex("init", "-q", f"{user}'s original copy", cwd=d)
-        # The creator keeps a full copy: 'pull' downloads everything new.
-        self.r.annex("wanted", ".", "anything", cwd=d)
-        ga = d / ".gitattributes"
-        if not ga.exists():
-            # -text: store every file byte for byte. Without it, Git for
-            # Windows (core.autocrlf=true) turns LF into CRLF in small
-            # files kept in git, so copies differ between systems.
-            ga.write_text(f"* -text\n"
-                          f"* annex.largefiles={LARGEFILES}\n"
-                          f".gitattributes annex.largefiles=nothing\n")
-        if not self._commit_all(d, message or f"Create dataset {name}"):
-            raise TdataError("nothing to commit")
-        self.r.git("remote", "add", "origin", url, cwd=d)
-        # A plain git push creates the repository on the server; git-annex
-        # can only talk to it once it exists.
-        self.r.git("push", "-q", "-u", "origin", BRANCH, "git-annex", cwd=d)
-        self._send(d)
-        self._adjust_if_needed(d)
+        try:
+            self._create(name, url, d, message, user, published, resuming)
+        except TdataError as e:
+            raise TdataError(f"{e}\nThe dataset isn't complete yet. Once the "
+                             "problem is solved, run the same 'tdata create' "
+                             "again: it continues where it stopped") from e
+        except KeyboardInterrupt:
+            self.r.out("interrupted; run the same 'tdata create' again to "
+                       "continue")
+            raise
         self.r.out(f"done: dataset {name} is on the server")
         return d
+
+    def _create(self, name, url, d, message, user, published, resuming):
+        """The steps of create. Each can be repeated after an interruption."""
+        d.mkdir(parents=True, exist_ok=True)
+        self.r.out(f"{'continuing' if resuming else 'creating'} dataset "
+                   f"{name} from {d}")
+        if not resuming:
+            self.r.git("init", "-q", cwd=d)
+            self.r.git("config", CREATING_KEY, "true", cwd=d)
+        # With a commit, the set-up below was finished. Don't repeat it:
+        # on Windows 'annex init' would then switch branches.
+        if not (resuming and self._has(d, "HEAD")):
+            self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
+            # The description is stored on the server; without one git-annex
+            # uses user@hostname:path, which leaks local account details.
+            self.r.annex("init", "-q", f"{user}'s original copy", cwd=d)
+            # The creator keeps a full copy: 'pull' downloads everything new.
+            self.r.annex("wanted", ".", "anything", cwd=d)
+            self._write_attributes(d)
+        if (not self._commit_all(d, message or f"Create dataset {name}")
+                and not self._has(d, "HEAD")):
+            raise TdataError("nothing to commit")
+        if self.r.config("remote.origin.url", cwd=d):
+            self.r.git("remote", "set-url", "origin", url, cwd=d)
+        else:
+            self.r.git("remote", "add", "origin", url, cwd=d)
+        if not published:
+            # A plain git push creates the repository on the server;
+            # git-annex can only talk to it once it exists.
+            self.r.git("push", "-q", "-u", "origin", BRANCH, "git-annex",
+                       cwd=d)
+        self._send(d)
+        self._created(d)
+
+    def _creating(self, d):
+        """Was a 'create' in this folder interrupted?"""
+        return self.r.config(CREATING_KEY, cwd=d, scope="--local") == "true"
+
+    def _created(self, d):
+        self._adjust_if_needed(d)
+        self.r.git("config", "--unset", CREATING_KEY, cwd=d, check=False,
+                   quiet=True)
+
+    def _check_new_name(self, name, d, repos, resuming):
+        """Stop if the name is taken. True if it's this folder's own
+        dataset, from an interrupted create that got as far as the push."""
+        path = self.repo_path(name).removesuffix(".git")
+        state = None
+        if resuming:
+            old = self._repo_name(self.r.config("remote.origin.url", cwd=d))
+            if old in repos and self._has(d, "HEAD"):
+                state = self._history_on_server(d)
+            if state == "ours" and old != path:
+                raise TdataError(
+                    f"{d} is already partly on the server as '{old}'; finish "
+                    f"that with 'tdata create {old}'")
+            if old != path:
+                state = None
+        if path in repos and state not in ("ours", "empty"):
+            raise TdataError(
+                f"there already is a dataset '{path}' on the server; choose "
+                "another name. To change that dataset, check it out and use "
+                "'tdata update'")
+        web = self._web_only()
+        if path in web:
+            raise TdataError(f"'{path}' is a folder served over HTTPS only "
+                             f"({web[path]}); choose another name")
+        return state == "ours"
+
+    def _history_on_server(self, d):
+        """What origin has: "empty" (the push that made it was cut off),
+        "ours" (shares history with this folder) or "other"."""
+        self.r.git("fetch", "-q", "--prune", "origin", cwd=d, capture=True,
+                   quiet=True)
+        refs = self.r.git("for-each-ref", "--format=%(refname)",
+                          "refs/remotes/origin", cwd=d, capture=True,
+                          quiet=True)
+        if not refs.strip():
+            return "empty"
+        base = self.r.git("merge-base", f"refs/heads/{BRANCH}",
+                          f"refs/remotes/origin/{BRANCH}", cwd=d,
+                          capture=True, quiet=True, check=False).strip()
+        return "ours" if re.fullmatch(r"[0-9a-f]{40,64}", base) else "other"
+
+    def _write_attributes(self, d):
+        ga = d / ".gitattributes"
+        try:
+            old = ga.read_bytes() if ga.exists() else b""
+            new = with_our_attributes(old)
+            if new != old:
+                ga.write_bytes(new)
+        except OSError as e:
+            raise TdataError(f"can't write {ga}: {e.strerror}")
+        if old and new != old:
+            self.r.out("added tdata's rules to the folder's .gitattributes: "
+                       "files are stored byte for byte, big ones in git-annex")
+        # A .gitattributes further down overrides the one at the top.
+        for top, dirs, names in os.walk(d):
+            if ".git" in dirs:
+                dirs.remove(".git")
+            if Path(top) != d and ".gitattributes" in names:
+                self.r.out(f"note: {Path(top) / '.gitattributes'} has its own "
+                           "rules for that folder; if they set 'text' or "
+                           "'eol', line endings there may change")
 
     def download_size(self, d):
         """(bytes, files, files of unknown size) not yet present in d.
@@ -516,13 +679,10 @@ class Tdata:
         repository doesn't have (e.g. HEAD is main but the data was pushed
         as master), it leaves an empty folder. Use main or master instead.
         """
-        def has(ref):
-            return self.r.git("rev-parse", "-q", "--verify", ref, cwd=d,
-                              capture=True, quiet=True, check=False).strip()
-        if has("HEAD"):
+        if self._has(d, "HEAD"):
             return
         for b in dict.fromkeys((BRANCH, "main", "master")):
-            if has(f"refs/remotes/origin/{b}"):
+            if self._has(d, f"refs/remotes/origin/{b}"):
                 self.r.git("checkout", "-q", "-B", b, "--track",
                            f"origin/{b}", cwd=d)
                 return
@@ -582,13 +742,20 @@ class Tdata:
         d = self.dataset_dir(folder)
         self.check_identity(cwd=d)
         user, name, access = self._access(d)
+        creating = self._creating(d)
+        if creating and access is None:
+            raise TdataError(f"{d} isn't on the server yet: run 'tdata "
+                             "create' on it again to finish publishing it")
         if access != "RW":
             raise TdataError(
                 f"'{user}' can only read {name}; to send updates, ask an "
                 f"admin to make you an uploader, or the dataset's owner to "
                 f"run 'ssh git@SERVER perms {name} + WRITERS {user}'")
+        self._check_nested(d)
         self._commit_all(d, message or "Update data")
         self._send(d)
+        if creating:            # this sent everything 'create' still had to
+            self._created(d)
         self.r.out("done: your changes are on the server")
 
     # get and drop run in the folder you're in (or gave with -C), not the
@@ -621,6 +788,9 @@ class Tdata:
             self.r.out("this copy:      full copy, counted as a backup")
         elif self.r.config("annex.private", cwd=d) == "true":
             self.r.out("this copy:      checkout, not counted as a backup")
+        if self._creating(d):
+            self.r.out("not completely on the server: 'tdata create' was "
+                       "interrupted; run it again to continue")
         changes = self._changes(d)
         unsent = self._unsent(d)
         missing = self.r.annex("find", "--not", "--in=here", cwd=d,
