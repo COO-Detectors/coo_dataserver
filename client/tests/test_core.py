@@ -45,10 +45,12 @@ class FakeRunner(Runner):
     """Records commands; answers git config, ssh and rev-parse from tables."""
 
     def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
-                 web_only="", refs=("HEAD",), missing="100\n200\n"):
+                 web_only="", refs=("HEAD",), missing="100\n200\n",
+                 branch="main", log="", changes=""):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
         self.calls = []
+        self.cwds = []                   # folder of each call
         self.lines = []
         self.info = info
         self.cfg = {"tdata.server": "ssh://git@data.example.org:2222",
@@ -57,6 +59,9 @@ class FakeRunner(Runner):
         self.toplevel = toplevel
         self.web_only = web_only
         self.refs = set(refs)            # refs 'rev-parse --verify' finds
+        self.branch = branch
+        self.log = log                   # 'git log' of commits not sent
+        self.changes = changes           # 'git status --short'
         self.missing = missing           # 'annex find --not --in=here' sizes
 
     def _out(self, line):
@@ -76,6 +81,7 @@ class FakeRunner(Runner):
             input=None):
         args = list(args)
         self.calls.append((args, input))
+        self.cwds.append(cwd)
         result = ""
         if args[:2] == ["git", "config"] and "--get" in args:
             value = self.cfg.get(args[-1])
@@ -86,6 +92,12 @@ class FakeRunner(Runner):
             result = value
         elif args[:3] == ["git", "annex", "find"] and "--in=here" in args:
             result = self.missing
+        elif args[:2] == ["git", "symbolic-ref"] and "--short" in args:
+            result = self.branch
+        elif args[:2] == ["git", "log"]:
+            result = self.log
+        elif args[:2] == ["git", "status"]:
+            result = self.changes
         elif args[:3] == ["git", "diff", "--cached"]:
             return 1                     # "there are staged changes"
         elif args[:2] == ["git", "rev-parse"] and "--verify" in args:
@@ -426,6 +438,44 @@ class TestPull(WithTools):
         self.assertIn("full copy, counted as a backup", r.output())
 
 
+    def test_does_not_commit_local_changes(self):
+        td, r = make(toplevel=self.tmp, config={"annex.uuid": "u-1"})
+        td.pull(self.tmp)
+        self.assertIn("--no-commit", r.calls[r.ran("git", "annex", "sync")][0])
+
+    def test_blocked_by_local_changes(self):
+        class Blocked(FakeRunner):
+            def run(self, args, **kw):
+                if args[:3] == ["git", "annex", "sync"]:
+                    raise TdataError("command failed (1)")
+                return super().run(args, **kw)
+        for changes, hint in ((" M a.txt\n", True), ("", False)):
+            with self.subTest(changes=changes):
+                r = Blocked(toplevel=self.tmp, config={"annex.uuid": "u-1"},
+                            changes=changes)
+                with self.assertRaises(TdataError) as e:
+                    Tdata(r).pull(self.tmp)
+                self.assertEqual("tdata update" in str(e.exception), hint)
+                self.assertEqual(r.ran("git", "annex", "get"), -1)
+
+
+class TestGetDrop(WithTools):
+    def test_paths_are_relative_to_the_folder(self):
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        td, r = make(toplevel=self.tmp, config={"annex.uuid": "u-1"})
+        td.drop(["."], sub)
+        td.get(["x.bin"], sub)
+        for command in ("drop", "get"):
+            i = r.ran("git", "annex", command)
+            self.assertEqual(r.cwds[i], sub.resolve())
+
+    def test_missing_folder(self):
+        with self.assertRaises(TdataError) as e:
+            Tdata(Runner(out=lambda line: None)).get(["x"], self.tmp / "nope")
+        self.assertIn("there is no folder", str(e.exception))
+
+
 class TestUpdate(WithTools):
     def dataset(self, info, url="ssh://git@data.example.org:2222/run42"):
         td, r = make(info=info, toplevel=self.tmp,
@@ -469,6 +519,29 @@ class TestUpdate(WithTools):
         self.assertIn("read only (as 'bob')", r.output())
 
 
+    def test_status_shows_what_was_not_sent(self):
+        def status(**kw):
+            r = FakeRunner(toplevel=self.tmp,
+                           config={"annex.uuid": "u-1"}, **kw)
+            Tdata(r).status(self.tmp)
+            log = r.calls[r.ran("git", "log")][0]
+            self.assertIn("refs/remotes/origin/main..HEAD", log)
+            return r.output()
+        self.assertIn("no local changes", status())
+        out = status(log="commit:mine\ncommit:more\n")
+        self.assertIn("not on the server: 2 changes", out)
+        self.assertNotIn("no local changes", out)
+        # Windows: git-annex's own commit on the adjusted branch
+        out = status(branch="adjusted/main(unlocked)",
+                     log="commit:git-annex adjusted branch\n")
+        self.assertIn("no local changes", out)
+        # an error message isn't a commit
+        self.assertIn("no local changes", status(log="fatal: bad revision\n"))
+        out = status(changes=" M a.txt\n")
+        self.assertIn("   M a.txt", out)
+        self.assertNotIn("no local changes", out)
+
+
 class TestRunner(unittest.TestCase):
     """The real runner, with Python itself as the command (any OS)."""
 
@@ -489,6 +562,21 @@ class TestRunner(unittest.TestCase):
         self.assertIn("  boom", lines)
         self.assertEqual(r.run(self.py("import sys; sys.exit(3)"),
                                check=False, quiet=True), 3)
+
+    def test_quiet_failure_says_why(self):
+        r = Runner(out=lambda line: self.fail("quiet"))
+        with self.assertRaises(TdataError) as e:
+            r.run(self.py("print('Permission denied (publickey).'); exit(255)"),
+                  capture=True, quiet=True)
+        self.assertIn("command failed (255)", str(e.exception))
+        self.assertIn("Permission denied (publickey).", str(e.exception))
+
+    def test_program_that_ignores_its_input(self):
+        r = Runner(out=lambda line: None)
+        with self.assertRaises(TdataError) as e:
+            r.run(self.py("import os; os.close(0); print('no'); exit(1)"),
+                  capture=True, quiet=True, input="x" * 10_000_000)
+        self.assertIn("no", str(e.exception))
 
     def test_missing_program(self):
         with self.assertRaises(TdataError) as e:

@@ -207,7 +207,11 @@ tdata get calibration/ run-0001.root
 tdata pull
 ```
 
-**See what's going on**: local changes, files not downloaded, and whether
+`pull` never commits or sends your own changes. If you changed a file that
+also changed on the server, it stops and leaves your version as it is: send
+it with `tdata update`, or move it out of the folder, then pull again.
+
+**See what's going on**: local changes, changes not sent yet, files not downloaded, and whether
 you can send updates:
 
 ```bash
@@ -220,6 +224,9 @@ with `tdata get`:
 ```bash
 tdata drop big-file.root
 ```
+
+File names for `get` and `drop` count from the folder you're in: `tdata drop .`
+in a subfolder drops only that subfolder's files.
 
 **Send your changes** (needs uploader rights, or your own dataset). Add,
 change or delete files in the folder as usual, then:
@@ -351,6 +358,8 @@ instead.
 | Message | What to do |
 |---|---|
 | `Permission denied (publickey)` | The server doesn't know your key, or ssh is using a different one. Check that the admin has added you, and that your key is loaded (`ssh-add -l`). Test with `ssh -p 2222 git@coo-nas.caltech.edu info`. |
+| `Host key verification failed` | This computer hasn't connected to the server before, and the window can't ask about it. Run `tdata list` once in a terminal and answer `yes`. If it worked before, ask the admin. |
+| `You have local changes` (from `pull`) | Files you changed also changed on the server. See `tdata pull` in section 6. |
 | `no server configured` | Run `tdata config server ssh://git@coo-nas.caltech.edu:2222`. |
 | `tell git who you are first` | Run the two `git config --global` commands in section 5. |
 | `git-annex is not installed` | Install it (section 2), then open a new terminal. |
@@ -435,7 +444,7 @@ Its `tdata pull` adds that last `sync` after the `get`.
 **`tdata pull`**
 
 ```bash
-git annex sync --no-push --no-content origin
+git annex sync --no-commit --no-push --no-content origin
 git annex get --auto --from origin .
 ```
 
@@ -476,6 +485,7 @@ git annex adjust --unlock            # Windows only
 
 ```bash
 git status --short                   # local changes
+git log origin/main..HEAD            # committed here, not sent yet
 git annex find --not --in=here       # files not downloaded
 ssh -p 2222 git@HOST info            # your access
 ```

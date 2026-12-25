@@ -250,6 +250,10 @@ Design points:
   kept in git.
 - **What to download.** `checkout` sets `git annex wanted . anything` (or
   `present` with `--no-data`); `pull` then runs `git annex get --auto`.
+- **Only `update` and `create` commit.** `pull` syncs with `--no-commit`
+  (git-annex would otherwise commit local edits), and stops if git can't
+  merge without overwriting them. `status` also counts commits that aren't
+  on the server.
 - **Rights first.** `rights()` parses gitolite's `info` output (C = may
   create, W = may push). `create` and `update` stop before changing anything
   if the user lacks the right; the GUI greys out the buttons (checked in a

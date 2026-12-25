@@ -159,8 +159,10 @@ def gui():
         def work():
             try:
                 user, can_create, access = td.rights_for(f or None)
-            except Exception:
-                msgs.put(("rights", gen, None, None, ""))
+            except Exception as e:
+                # e.g. no connection: say so, but leave the buttons on
+                msgs.put(("rights", gen, None, None,
+                          str(e).splitlines()[-1].strip() if str(e) else ""))
                 return
             notes = []
             if not can_create:
