@@ -452,6 +452,42 @@ class ServerTest(unittest.TestCase):
         self.assertLess(int(S.server_git("attrs", "cat-file", "-s",
                                          "main:big.bin")), 1000)
 
+    def test_07e_repositories_inside_the_folder(self):
+        """git stores only a pointer to a repository inside another one;
+        create and update must not claim its files were sent."""
+        alice = S.users["alice"]
+        d = alice.path("outer")
+
+        def inner(name):
+            (d / name).mkdir(parents=True)
+            (d / name / "f.txt").write_text("f\n")
+            alice.git("init", "-q", cwd=d / name)
+            alice.git("add", ".", cwd=d / name)
+            alice.git("commit", "-q", "-m", "x", cwd=d / name)
+
+        inner("sub/my code")
+        p = alice.tdata("create", "outer", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("sub/my code", p.stdout)
+        self.assertEqual([x.name for x in d.iterdir()], ["sub"])
+        # left out on purpose: fine
+        (d / ".gitignore").write_text("my code/\n")
+        alice.tdata("create", "outer")
+        self.assertNotIn("my code", S.server_git(
+            "outer", "ls-tree", "-r", "--name-only", "main"))
+        # one that turns up later
+        inner("later")
+        (d / "new.txt").write_text("new\n")
+        p = alice.tdata("-C", "outer", "update", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertRegex(p.stdout, r"(?m)^  later$")
+        self.assertIn("?? new.txt", alice.git("status", "--short",
+                                              cwd=d).stdout)
+        (d / "later").rename(alice.path("later-moved"))
+        alice.tdata("-C", "outer", "update")
+        self.assertIn("new.txt", S.server_git(
+            "outer", "ls-tree", "-r", "--name-only", "main"))
+
     def test_08_checkout_is_private_and_untrusted(self):
         bob = S.users["bob"]
         bob.tdata("checkout", "run7")

@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -246,6 +247,33 @@ class Tdata:
         return bool(self.r.git("rev-parse", "-q", "--verify", ref, cwd=d,
                                capture=True, quiet=True, check=False).strip())
 
+    def _check_nested(self, d, repo=True):
+        """Stop if d holds other git repositories: git would record only a
+        pointer to them, and their files would never reach the server.
+        Ignored ones, and pointers already in the dataset, are fine."""
+        with tempfile.TemporaryDirectory() as tmp:
+            git = ["git"]
+            if not repo:        # let git look without changing the folder
+                t = Path(tmp) / ".git"
+                self.r.run(["git", f"--git-dir={t}", "init", "-q"], cwd=tmp,
+                           capture=True, quiet=True)
+                git += [f"--git-dir={t}", f"--work-tree={d}"]
+            # git doesn't look into them: it lists each as "NAME/"
+            out = self.r.run(git + ["ls-files", "-z", "--others",
+                                    "--exclude-standard"], cwd=d,
+                             capture=True, quiet=True)
+        nested = [x.rstrip("/") for x in out.split("\0") if x.endswith("/")]
+        if nested:
+            shown = nested[:10]
+            if len(nested) > 10:
+                shown.append(f"... and {len(nested) - 10} more")
+            raise TdataError(
+                "these subfolders are git repositories (or datasets) of "
+                "their own, so their files would not be sent:\n  "
+                + "\n  ".join(shown) +
+                "\nMove them out of the folder, or list them in .gitignore "
+                "to leave them out. Nothing was changed")
+
     def _commit_all(self, d, message):
         self.r.annex("add", ".", cwd=d)          # large files -> annex
         self.r.git("add", "-A", ".", cwd=d)      # small files, deletions
@@ -398,6 +426,8 @@ class Tdata:
                 f"'{user}' may not create datasets; ask an admin to run "
                 f"'ssh git@SERVER roles add {user} creators'")
         published = self._check_new_name(name, d, repos, resuming)
+        if d.is_dir():
+            self._check_nested(d, repo=resuming)
         if confirm is not None:
             size, files = folder_size(d)
             what = ("This continues an interrupted 'create' of" if resuming
@@ -721,6 +751,7 @@ class Tdata:
                 f"'{user}' can only read {name}; to send updates, ask an "
                 f"admin to make you an uploader, or the dataset's owner to "
                 f"run 'ssh git@SERVER perms {name} + WRITERS {user}'")
+        self._check_nested(d)
         self._commit_all(d, message or "Update data")
         self._send(d)
         if creating:            # this sent everything 'create' still had to

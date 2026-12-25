@@ -47,7 +47,7 @@ class FakeRunner(Runner):
     def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
                  web_only="", refs=("HEAD",), missing="100\n200\n",
                  branch="main", log="", changes="", origin_refs="",
-                 merge_base="", fail=()):
+                 merge_base="", fail=(), others=""):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
         self.calls = []
@@ -65,6 +65,7 @@ class FakeRunner(Runner):
         self.changes = changes           # 'git status --short'
         self.origin_refs = origin_refs   # what 'git fetch' found
         self.merge_base = merge_base     # history shared with the server
+        self.others = others             # 'git ls-files --others -z'
         self.fail = tuple(fail)          # a command that fails
         self.missing = missing           # 'annex find --not --in=here' sizes
 
@@ -100,6 +101,8 @@ class FakeRunner(Runner):
             result = self.missing
         elif args[:2] == ["git", "symbolic-ref"] and "--short" in args:
             result = self.branch
+        elif "ls-files" in args:
+            result = self.others
         elif args[:2] == ["git", "for-each-ref"]:
             result = self.origin_refs
         elif args[:2] == ["git", "merge-base"]:
@@ -421,6 +424,26 @@ class TestCreate(WithTools):
         td.update(target)
         self.assertGreater(r.ran("git", "config", "--unset", "tdata.creating"),
                            r.ran("git", "annex", "sync"))
+
+    # ---- git repositories inside the folder ----
+
+    def test_nested_repositories_are_refused(self):
+        others = "a.txt\0code/\0sub/my run/\0z.txt\0"
+        target = self.tmp / "new"
+        target.mkdir()
+        td, r = make(others=others)
+        with self.assertRaises(TdataError) as e:
+            td.create("new", target)
+        self.assertIn("\n  code\n  sub/my run\n", str(e.exception))
+        self.assertNotIn("a.txt", str(e.exception))
+        self.assertEqual(r.ran("git", "init"), -1)
+        self.assertEqual(list(target.iterdir()), [])
+        target, td, r = self.interrupted(origin="run42", others=others,
+                                         toplevel=self.tmp)
+        r.cfg["annex.uuid"] = "u"
+        with self.assertRaisesRegex(TdataError, "sub/my run"):
+            td.update(target)
+        self.assertEqual(r.ran("git", "annex", "add"), -1)
 
     # ---- .gitattributes ----
 
