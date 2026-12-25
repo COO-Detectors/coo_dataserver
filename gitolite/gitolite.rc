@@ -59,6 +59,9 @@ $ENV{GIT_ANNEX_SHELL_APPENDONLY} = 'true';
         'sskm',     # users: add/replace their own extra keys over ssh
         'htpasswd', # users: set their own web password over ssh
         'web-only', # list HTTP-only folders (used by 'tdata list')
+        # Only a push creates a dataset. Without this, a creator who mistypes
+        # a name in 'git clone' or 'tdata checkout' would create it, empty.
+        'no-create-on-read',
         'roles',    # admins: who may create datasets / push to all of them
     ],
 );

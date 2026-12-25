@@ -114,7 +114,8 @@ repo gitolite-admin             # admin only; VREF/NAME keeps keydir/ flat
     -   =   @all                # deny: the dataset rule below matches this name too
 
 repo [a-zA-Z0-9].*              # datasets: wildcard ("wild") repos
-    C       =   @creators       # create by pushing to a new name
+    C       =   @creators       # create by pushing to a new name (only pushing:
+                                # gitolite.rc has no-create-on-read)
     RW      =   CREATOR         # the creator owns it (no rewinds: RW, not RW+)
     RW      =   WRITERS @uploaders
     R       =   @all
@@ -173,6 +174,12 @@ step with each bare repo:
   in `data/www` is left alone, including HTTP-only folders that contain a git
   repository or have the same name as a dataset. If such a folder is in the
   way of a shared dataset, the log says so and the dataset isn't published.
+- **Links:** rclone follows links, since annexed files are links. So links
+  that point outside their dataset or into a `.git` (other than to the
+  dataset's own annexed content) are left out of the web copy, and named in
+  the log ([server/annex-unsafe-links](../server/annex-unsafe-links)). They
+  are filtered out before the checkout, so they never exist in `data/www`.
+  Absolute links and links with `..` after a folder name are left out too.
 - **Nested names:** datasets `run1` and `run1/calib` can both exist; the
   second one's web copy sits inside the first one's folder, and refreshing
   or removing one leaves the other. If `run1` also has its own `calib`
@@ -306,6 +313,10 @@ first start: a server first started with an older image keeps its
 
 ## Security notes
 
+- The web password file is mounted in the rclone container, so anything that
+  makes rclone read outside `data/www` would expose it. Links in datasets
+  are filtered (see [the web copy](#the-web-copy-annex-checkout)); links in
+  HTTP-only folders, which only admins can put there, are not.
 - sshd: keys only, only the `git` user, no TTY or forwarding
   ([server/sshd_config](../server/sshd_config)).
 - `PerSourcePenalties no`: with rootless podman every client appears to come

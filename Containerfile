@@ -48,10 +48,12 @@ RUN f=/usr/local/share/coo-dataserver/local/commands/git-annex-shell \
  && sed -i 's|/$repo$end";|/$repo.git$end";|' "$f" \
  && grep -Fq '/$repo.git$end";' "$f" \
  && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/git-annex-shell, with .git added to the repo path' "$f"
-COPY server/annex-checkout server/annex-untrust-new /usr/local/bin/
+COPY server/annex-checkout server/annex-untrust-new server/annex-unsafe-links \
+        /usr/local/bin/
 COPY server/sshd_config /etc/ssh/sshd_config
 COPY server/entrypoint.sh /usr/local/sbin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/bin/annex-untrust-new \
+        /usr/local/bin/annex-unsafe-links \
         /usr/local/sbin/entrypoint.sh \
         /usr/local/share/coo-dataserver/local/commands/* \
         /usr/local/share/coo-dataserver/local/hooks/common/* \

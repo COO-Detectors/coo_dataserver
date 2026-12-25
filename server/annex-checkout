@@ -32,6 +32,7 @@
 #                                     then master)
 set -u
 umask 022
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 ENV_FILE=${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}
 # shellcheck source=/dev/null
@@ -61,6 +62,8 @@ enabled() {
 # Changes whenever a push, an annex upload or a config change touches the repo.
 fingerprint() {
     {
+        # Raise this when web copies made by older versions need a refresh.
+        echo "version=2"
         echo "share-default=$SHARE_DEFAULT"
         git --git-dir="$1" for-each-ref --format='%(objectname) %(refname)'
         git --git-dir="$1" config --get-regexp '^httpshare\.' 2>/dev/null
@@ -145,8 +148,37 @@ pick_ref() {
     return 1
 }
 
+# Print the commit to check out for ref $1: the ref itself or, if it has links
+# that must not be published (see annex-unsafe-links), a copy without them.
+# Done before the checkout, so such a link never exists in the web root.
+publishable() {
+    local ref=$1 tmp tree rc=1 link
+    tmp=$(mktemp -d "$STATE_DIR/links.XXXXXX") || return 1
+    if perl "$HERE/annex-unsafe-links" "$ref" > "$tmp/unsafe"; then
+        if [ ! -s "$tmp/unsafe" ]; then
+            git rev-parse --verify "$ref^{commit}"
+            rc=$?
+        else
+            while IFS= read -r -d '' link; do
+                log "not publishing link $link (points outside the dataset)" >&2
+            done < "$tmp/unsafe"
+            # Fixed dates and name: the same ref always gives the same commit.
+            GIT_INDEX_FILE="$tmp/index" git read-tree "$ref" &&
+                GIT_INDEX_FILE="$tmp/index" git update-index --force-remove \
+                    -z --stdin < "$tmp/unsafe" &&
+                tree=$(GIT_INDEX_FILE="$tmp/index" git write-tree) &&
+                GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \
+                    git -c user.name=coo-dataserver -c user.email=git@localhost \
+                    commit-tree "$tree" -p "$ref" -m "web copy without unsafe links"
+            rc=$?
+        fi
+    fi
+    rm -rf "$tmp"
+    return $rc
+}
+
 refresh() {
-    local bare="$REPO_BASE/$REPO.git" co="$WWW_ROOT/$REPO" ref
+    local bare="$REPO_BASE/$REPO.git" co="$WWW_ROOT/$REPO" ref commit
     if [ ! -d "$bare" ]; then
         is_ours "$REPO" && { log "repo is gone, removing checkout"; remove_checkout; }
         rm -f "$STATE_DIR/fingerprint/$(key_of "$REPO")" \
@@ -188,8 +220,10 @@ refresh() {
         log "no branch to check out yet"
         return 0
     fi
+    commit=$(publishable "$ref") ||
+        { log "ERROR: could not check the links in $ref"; return 1; }
     # A single -f: never clean away another dataset's web copy inside this one.
-    git -c advice.detachedHead=false checkout -q -f --detach "$ref" &&
+    git -c advice.detachedHead=false checkout -q -f --detach "$commit" &&
         git clean -q -fd || { log "ERROR: checkout of $ref failed"; return 1; }
 
     if $annex; then
