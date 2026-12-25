@@ -1,0 +1,66 @@
+#!/usr/bin/perl
+# List the symbolic links in a commit that must not be published on the web.
+#   annex-unsafe-links COMMIT      (run inside the web copy)
+# Output: their paths, each ended by a NUL byte.
+#
+# The web server follows links, because annexed files are links into
+# .git/annex/objects. A link made by hand could just as well point at the web
+# password file or at another dataset's .git, so only these are published:
+#   - links to annexed content of this dataset (.git/annex/objects/...);
+#   - relative links to something else in this dataset, outside any .git*.
+#
+# Decided from the link text alone. That's safe with chains of links too:
+# '..' is only accepted at the start of a target, where it counts from a real
+# folder, and any link further along the path is itself on the list if it
+# leaves the dataset. (So 'a/../b' is refused; write 'b'.)
+use strict;
+use warnings;
+use File::Temp;
+
+my $commit = shift // die "usage: annex-unsafe-links COMMIT\n";
+
+sub is_safe {
+    my ( $path, $target ) = @_;
+    return 0 if $target eq '' or $target =~ m(^/) or $target =~ /\0/;
+    my @dir = split m(/), $path;
+    pop @dir;
+    my @t = grep { $_ ne '' and $_ ne '.' } split m(/), $target;
+    while ( @t and $t[0] eq '..' ) {
+        return 0 unless @dir;    # climbs out of the dataset
+        pop @dir;
+        shift @t;
+    }
+    return 0 if grep { $_ eq '..' } @t;
+    my @full = ( @dir, @t );
+    return 1 if @full > 3 and join( '/', @full[ 0 .. 2 ] ) eq '.git/annex/objects';
+    return !grep { /^\.git/i } @full;
+}
+
+my @links;                       # [path, blob]
+open( my $tree, '-|', 'git', 'ls-tree', '-r', '-z', '--full-tree', $commit )
+  or die "git ls-tree: $!\n";
+{
+    local $/ = "\0";
+    while ( my $line = <$tree> ) {
+        chomp $line;
+        push @links, [ $2, $1 ] if $line =~ /^120000 blob ([0-9a-f]+)\t(.*)$/s;
+    }
+}
+close($tree) or die "git ls-tree failed\n";
+exit 0 unless @links;
+
+# All link targets with one git process; datasets can have many files.
+my $ids = File::Temp->new;
+print $ids "$_->[1]\n" for @links;
+close($ids) or die "temporary file: $!\n";
+open( STDIN, '<', $ids->filename ) or die "temporary file: $!\n";
+open( my $cat, '-|', 'git', 'cat-file', '--batch' ) or die "git cat-file: $!\n";
+for my $link (@links) {
+    my $head = <$cat> // die "git cat-file stopped early\n";
+    my ($size) = $head =~ /^[0-9a-f]+ blob (\d+)$/ or die "git cat-file: $head";
+    my $got = read( $cat, my $target, $size + 1 );    # with the final newline
+    die "git cat-file: short read\n" unless defined $got and $got == $size + 1;
+    chop $target;
+    print "$link->[0]\0" unless is_safe( $link->[0], $target );
+}
+close($cat) or die "git cat-file failed\n";

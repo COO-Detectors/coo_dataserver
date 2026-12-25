@@ -1,7 +1,7 @@
 """Tests of server/annex-checkout on its own: which folders in the web root
 it may change or delete.
 
-Needs only bash, git and util-linux (flock, setsid): no containers and no
+Needs only bash, perl, git and util-linux (flock, setsid): no containers and no
 git-annex, because the test datasets are plain git repositories.
 """
 
@@ -16,7 +16,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "server" / "annex-checkout"
 
 
 def setUpModule():
-    for tool in ("bash", "git", "flock", "setsid"):
+    for tool in ("bash", "perl", "git", "flock", "setsid"):
         if not shutil.which(tool):
             raise unittest.SkipTest(f"{tool} is not installed")
 
@@ -129,6 +129,69 @@ class WebCopyTest(unittest.TestCase):
         self.worker("all")
         self.assertFalse((self.www / "run1").exists())
         self.assertEqual(original.stat().st_mode & 0o777, 0o444)
+
+    # ---- links ----
+
+    def push_links(self, name, links):
+        """Commit symbolic links {path: target} to a dataset."""
+        work = Path(tempfile.mkdtemp(dir=self.tmp))
+        self.git("clone", "-q", self.repos / f"{name}.git", work)
+        for path, target in links.items():
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).symlink_to(target)
+        self.git("-C", work, "add", "-A")
+        self.git("-C", work, "commit", "-qm", "links")
+        self.git("-C", work, "push", "-q", "origin", "HEAD:main")
+
+    def test_only_links_within_the_dataset_are_published(self):
+        good = {"inside": "a.txt",
+                "sub/up": "../a.txt",
+                "sub/dir": "../sub2",
+                "sub2/annexed": "../.git/annex/objects/aa/bb/KEY/KEY",
+                "missing": "not-there.txt",
+                "odd\nname": "a.txt"}
+        bad = {"absolute": "/auth/htpasswd",
+               "climbs": "../other/file",
+               "sub/climbs": "../../other/file",
+               "dir-out": "../../auth",
+               "git": ".git",
+               "sub/gitconfig": "../.git/config",
+               "nested-git": "calib/.git/config",
+               "not-objects": ".git/annex/objects/../../config",
+               # 'top' is fine by itself, but /.. after it would climb out
+               "x/y/top": "../..",
+               "x/y/via-top": "top/../../auth/htpasswd",
+               "bad\nname": "/etc/passwd"}
+        fine_alone = "x/y/top"
+        good[fine_alone] = bad.pop(fine_alone)
+        self.push("run1", a="1")
+        self.push_links("run1", {**good, **bad})
+        out = self.worker("all")
+        co = self.www / "run1"
+        for path, target in good.items():
+            with self.subTest(good=path):
+                self.assertTrue((co / path).is_symlink())
+                self.assertEqual(os.readlink(co / path), target)
+        for path in bad:
+            with self.subTest(bad=path):
+                self.assertFalse((co / path).is_symlink())
+        self.assertEqual((co / "a.txt").read_text(), "1")
+        self.assertIn("not publishing link absolute", out)
+        # still gone, and nothing else disturbed, after more refreshes
+        self.push("run1", a="2")
+        self.worker("all")
+        self.worker("all", "--force")
+        self.assertFalse((co / "absolute").is_symlink())
+        self.assertTrue((co / "inside").is_symlink())
+        self.assertEqual((co / "a.txt").read_text(), "2")
+
+    def test_nothing_is_published_if_links_cannot_be_checked(self):
+        self.push("run1", a="1")
+        self.push_links("run1", {"bad": "/auth/htpasswd"})
+        copy = self.tmp / "annex-checkout"      # without its helper script
+        shutil.copy(SCRIPT, copy)
+        self.assertIn("ERROR", self.cmd("bash", copy, "all"))
+        self.assertFalse((self.www / "run1/bad").is_symlink())
 
     # ---- plain (HTTP-only) folders ----
 

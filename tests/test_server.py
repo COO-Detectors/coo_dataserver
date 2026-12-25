@@ -519,6 +519,53 @@ class ServerTest(unittest.TestCase):
             S.web("/Old_Run_1/old.bin")), 60, "old.bin on the web")
         self.assertEqual(got, data)
 
+    def test_16d_links_cannot_leave_the_dataset(self):
+        """rclone follows links (annexed files are links). A link committed
+        to a dataset must not expose files outside that dataset."""
+        alice = S.users["alice"]
+        d = alice.path("links")
+        d.mkdir()
+        (d / "real.txt").write_text("real\n")
+        (d / "inside.txt").symlink_to("real.txt")
+        outside = {"passwords.txt": "/auth/htpasswd",
+                   "system.txt": "/etc/passwd",
+                   "gitconfig.txt": "../run7/.git/config"}
+        for name, target in outside.items():
+            (d / name).symlink_to(target)
+        alice.tdata("create", "links", "links")
+        # links within the dataset keep working
+        wait_for(lambda: S.web("/links/inside.txt")[1] == b"real\n", 60,
+                 "the links dataset on the web")
+        for name, target in outside.items():
+            with self.subTest(link=target):
+                self.assertEqual(S.web(f"/links/{name}")[0], 404)
+
+    def test_16f_unlocked_files_on_the_web(self):
+        """A file committed unlocked ('git annex unlock', as the user guide
+        says for editing) is served with its content, also next to a link
+        that isn't published."""
+        alice = S.users["alice"]
+        d = alice.path("links")
+        for n in (1, 2):                # new, then changed
+            data = os.urandom(100_000)
+            if n == 2:
+                alice.git("annex", "unlock", "edit.bin", cwd=d)
+            (d / "edit.bin").write_bytes(data)
+            alice.tdata("-C", "links", "update", "-m", f"edit {n}")
+            wait_for(lambda: S.web("/links/edit.bin")[1] == data, 60,
+                     f"version {n} of edit.bin on the web")
+
+    def test_16e_mistyped_checkout_creates_nothing(self):
+        """gitolite can create a repository when a creator merely reads a
+        name that doesn't exist; only 'tdata create' (a push) should."""
+        alice = S.users["alice"]             # a creator
+        p = alice.tdata("checkout", "run7-typo", check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertNotEqual(
+            S.exec("test", "-e", "/data/git/repositories/run7-typo.git",
+                   check=False).returncode, 0,
+            "a mistyped checkout created a dataset on the server")
+
     def test_17_http_only_folder(self):
         alice = S.users["alice"]
         S.exec("sh", "-c", "mkdir -p /data/www/photos && "

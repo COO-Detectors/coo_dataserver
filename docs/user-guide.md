@@ -333,6 +333,9 @@ Then:
     [WinSCP](https://winscp.net), [Cyberduck](https://cyberduck.io) or
     [rclone](https://rclone.org) instead (protocol "WebDAV", with TLS/HTTPS).
 
+Links (symlinks) you add to a dataset show up on the web only if they point
+to another file or folder in the same dataset, with a relative path.
+
 The web shows the latest version of each dataset. For older versions, or to
 send updates, use `tdata`.
 
@@ -353,6 +356,7 @@ instead.
 | `git-annex is not installed` | Install it (section 2), then open a new terminal. |
 | `... may not create datasets` | You're not a creator; ask the admin (section 4). |
 | `... can only read DATASET` | You can't send updates to that dataset; ask the admin or the dataset's owner. Your changes are still in your folder, untouched. |
+| `autocreate denied` or `DENIED by existence` | There's no dataset with that name. Check the spelling with `tdata list`. |
 | `... is served over HTTPS only` | It's a web-only folder; use the address shown. |
 | `nothing to commit` | `tdata update`/`create` found no changed files. |
 | Web asks for a password again and again | Set or reset it with `tdata web-password`. The login is your tdata user name, not your Caltech login. |

@@ -20,7 +20,7 @@ tests, CI and releases, and what's been tested. How it works inside is in
 | `Containerfile` | server image (fedora-minimal + gitolite3 + git-annex + sshd) |
 | `compose.yaml` | the services: gitolite, rclone (webdav), optional Caddy |
 | `compose.build.yaml` | override: build the server image from this checkout instead of pulling it |
-| `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout`, `Caddyfile` |
+| `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout` and its helper scripts, `Caddyfile` |
 | `gitolite/` | `gitolite.rc`, initial `gitolite.conf` and `roles.conf`; `local/` = gitolite `LOCAL_CODE` (commands, hooks, triggers) |
 | `client/` | the `coo-tdata` Python package: `src/tdata/{core,cli,gui}.py`, unit tests in `client/tests/` |
 | `tests/test_server.py` | integration test: real image, real compose file, two layers of users |
@@ -69,7 +69,7 @@ running them:
 python3 -m unittest discover -s client/tests -v
 ```
 
-**Web-copy worker tests** (Linux with bash, git and util-linux; seconds, no
+**Web-copy worker tests** (Linux with bash, perl, git and util-linux; seconds, no
 containers or git-annex). The command below for the integration test runs
 these too; on their own:
 
@@ -201,6 +201,9 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   seconds, including after a bare `git annex copy --to` with no push;
 - the web-copy worker leaves alone plain folders that contain a git
   repository or share a name with an unshared dataset, and nested datasets;
+- links in a dataset can't expose the web password file, system files or
+  another dataset's `.git`; files committed unlocked are served;
+- a creator's mistyped checkout doesn't create a dataset;
 - HTTP-only folders: clone/checkout/push get the HTTPS-only message;
   `tdata list` shows "web only";
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for

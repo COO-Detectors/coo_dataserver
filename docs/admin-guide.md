@@ -254,7 +254,8 @@ It's served at `WEB_URL/run-photos/` with the same logins. `tdata list`
 shows it as "web only", and anyone trying to clone or push to that name is
 told to use the web address instead. The server never changes these
 folders, and no dataset can be created with the same name. Delete the
-folder to unpublish it.
+folder to unpublish it. Links (symlinks) in these folders are followed, so
+don't copy in folders from people you don't trust without checking for links.
 
 ## Bringing in existing repositories
 
