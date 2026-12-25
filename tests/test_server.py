@@ -57,6 +57,11 @@ def run(args, check=True, **kw):
     kw.setdefault("stdout", subprocess.PIPE)
     kw.setdefault("stderr", subprocess.STDOUT)
     kw.setdefault("text", True)
+    if kw.get("input") is None:
+        # Never the tester's terminal: tdata would ask questions there that
+        # nobody sees, because the output is captured.
+        kw.pop("input", None)
+        kw.setdefault("stdin", subprocess.DEVNULL)
     p = subprocess.run(args, **kw)
     if check and p.returncode != 0:
         raise AssertionError(f"command failed ({p.returncode}): "
