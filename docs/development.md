@@ -183,6 +183,9 @@ Tested end to end by `tests/test_server.py` (Fedora 45 image, rootless
 podman with SELinux on, git-annex 10.20261208 on the client):
 
 - server first start and restart on the same data; version label and log line;
+- a first start cut off at several steps finishes on the next start; a bad
+  admin key is refused; `ADMIN_KEY_FILE`; a changed `GIT_UID` keeps web
+  passwords working;
 - `ukm` adds users; FlatKeys rejects `team/carol`, `carol@lap.top`,
   `Carol_X`; non-admins can't run `ukm` or read `gitolite-admin`;
 - `roles`: list for anyone, changes for admins only; `tdata create` refused

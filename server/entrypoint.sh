@@ -3,7 +3,8 @@
 #
 # Environment:
 #   ADMIN_KEY        public key text for the gitolite admin (first start only)
-#   ADMIN_KEY_FILE   or a path to that key inside the container
+#   ADMIN_KEY_FILE   or a path to that key inside the container, e.g.
+#                    /data/admin.pub
 #   ADMIN_NAME       gitolite name for that key (default: admin)
 #   GIT_UID/GIT_GID  remap the git user's uid/gid to match host ownership
 #   SHARE_DEFAULT    true/false: publish a checkout for repos without an
@@ -73,14 +74,19 @@ done
 # --- web password file (gitolite writes it, rclone reads it) -------------
 mkdir -p "$DATA/auth"
 [ -f "$DATA/auth/htpasswd" ] || install -o git -g git -m 0640 /dev/null "$DATA/auth/htpasswd"
-chown git:git "$DATA/auth"; chmod 0750 "$DATA/auth"
+chown -R git:git "$DATA/auth"       # the file too: GIT_UID may have changed
+chmod 0750 "$DATA/auth"
 
 # --- ssh host keys --------------------------------------------------------
 for t in ed25519 rsa; do
     f=$KEY_DIR/ssh_host_${t}_key
-    if [ ! -f "$f" ]; then
+    if [ ! -s "$f" ]; then
         log "generating $t host key"
-        ssh-keygen -q -t "$t" -N '' -C "coo-dataserver" -f "$f"
+        # under another name first, so an interruption can't leave half a key
+        rm -f "$f.new" "$f.new.pub"
+        ssh-keygen -q -t "$t" -N '' -C "coo-dataserver" -f "$f.new"
+        mv "$f.new.pub" "$f.pub"
+        mv "$f.new" "$f"
     fi
 done
 chmod 0600 "$KEY_DIR"/ssh_host_*_key
@@ -108,6 +114,7 @@ if [ ! -f "$GIT_HOME/.gitolite.rc" ] || [ "${GITOLITE_MANAGE_RC:-1}" = 1 ]; then
 fi
 # Repos created by gitolite get HEAD -> main, which is what tdata pushes.
 # (Repos with another default branch work too: HEAD is per repo.)
+rm -f "$GIT_HOME/.gitconfig.lock"      # left by a git that was killed
 as_git git config --global init.defaultBranch main
 as_git git config --global user.name "coo-dataserver"
 as_git git config --global user.email "git@localhost"
@@ -118,29 +125,67 @@ if ! [[ $name =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
     log "ADMIN_NAME '$name' must be lowercase letters, digits, '.' or '-'"; exit 1
 fi
 
-if [ ! -d "$GIT_HOME/repositories/gitolite-admin.git" ]; then
+# A first start can be cut off anywhere (power loss, 'compose down', a bad
+# setting). Until everything below is done, the next start does it again.
+admin_repo=$GIT_HOME/repositories/gitolite-admin.git
+marker=$GIT_HOME/.coo-dataserver-conf-installed
+in_admin_repo() { as_git git -C "$admin_repo" cat-file -e "HEAD:$1" 2>/dev/null; }
+# Is $1 a repository nothing was ever committed to?
+is_empty_repo() {
+    [ -d "$1" ] && [ ! -e "$1/packed-refs" ] &&
+        [ -z "$(find "$1/refs/heads" -type f 2>/dev/null)" ]
+}
+
+if [ -d "$admin_repo" ]; then
+    # Left by a git that was killed; none is running now.
+    find "$admin_repo" -name '*.lock' -type f -delete
+fi
+
+if [ -d "$GIT_HOME/.gitolite" ]; then
+    # gitolite refuses to run if it has its folder but not this one.
+    as_git mkdir -p "$GIT_HOME/.gitolite/logs"
+fi
+
+if [ ! -e "$marker" ] && ! in_admin_repo conf/roles.conf; then
     key=${ADMIN_KEY:-}
     if [ -z "$key" ] && [ -n "${ADMIN_KEY_FILE:-}" ]; then
-        key=$(cat "$ADMIN_KEY_FILE")
+        if ! key=$(cat "$ADMIN_KEY_FILE"); then
+            log "can't read ADMIN_KEY_FILE '$ADMIN_KEY_FILE': it must be a path inside the container, e.g. /data/admin.pub for data/admin.pub"
+            exit 1
+        fi
     fi
     # gitolite ignores a key file that isn't exactly one line, which would
     # lock the admin out; drop CRs and blank lines (a trailing newline from
     # a .pub file, a Windows paste) and insist on a single key.
     key=$(printf '%s\n' "$key" | tr -d '\r' | grep -v '^[[:space:]]*$' || true)
-    if [ -z "$key" ]; then
+    if [ -n "$key" ]; then
+        if [ "$(printf '%s\n' "$key" | wc -l)" -ne 1 ]; then
+            log "ADMIN_KEY must be a single ssh public key (one line)"
+            exit 1
+        fi
+        tmp=$(mktemp -d)
+        printf '%s\n' "$key" > "$tmp/$name.pub"
+        # Later starts don't read the key again, so a bad one would lock
+        # the admin out.
+        if ! ssh-keygen -l -f "$tmp/$name.pub" >/dev/null 2>&1; then
+            log "ADMIN_KEY isn't a valid ssh public key (one line, like 'ssh-ed25519 AAAA... you@laptop')"
+            exit 1
+        fi
+        if [ -d "$GIT_HOME/.gitolite" ] &&
+           { [ ! -d "$admin_repo" ] || is_empty_repo "$admin_repo"; }; then
+            log "starting an interrupted first start again"
+            rm -rf "$admin_repo" "$GIT_HOME/.gitolite/conf"
+        fi
+        chown -R git:git "$tmp"
+        log "initialising gitolite with admin '$name'"
+        as_git gitolite setup -pk "$tmp/$name.pub"
+        rm -rf "$tmp"
+    elif in_admin_repo "keydir/$name.pub"; then
+        as_git gitolite setup       # interrupted, but it has the key already
+    else
         log "first start: set ADMIN_KEY (or ADMIN_KEY_FILE) to the admin's ssh public key"
         exit 1
     fi
-    if [ "$(printf '%s\n' "$key" | wc -l)" -ne 1 ]; then
-        log "ADMIN_KEY must be a single ssh public key (one line)"
-        exit 1
-    fi
-    tmp=$(mktemp -d)
-    printf '%s\n' "$key" > "$tmp/$name.pub"
-    chown -R git:git "$tmp"
-    log "initialising gitolite with admin '$name'"
-    as_git gitolite setup -pk "$tmp/$name.pub"
-    rm -rf "$tmp"
 else
     # Re-installs hooks and authorized_keys, and runs the POST_COMPILE
     # trigger that re-syncs every checkout.
@@ -149,21 +194,26 @@ fi
 
 # Replace gitolite's sample config (admin repo + 'testing') with ours, once.
 # Committed to the admin repo the way gitolite documents for server-side
-# changes: clone, commit, 'gitolite push'. The marker makes an interrupted
-# first start finish this on the next start.
-marker=$GIT_HOME/.coo-dataserver-conf-installed
+# changes: clone, commit, 'gitolite push'.
 if [ ! -e "$marker" ]; then
-    log "installing initial gitolite.conf"
-    tmp=$(as_git mktemp -d)
-    as_git git clone -q "$GIT_HOME/repositories/gitolite-admin.git" "$tmp/admin"
-    for f in gitolite.conf roles.conf; do
-        sed "s/@ADMIN@/$name/g" "$SHARE/$f" |
-            as_git tee "$tmp/admin/conf/$f" >/dev/null
-    done
-    as_git git -C "$tmp/admin" add conf
-    as_git git -C "$tmp/admin" commit -q -am "Initial config for coo-dataserver"
-    as_git sh -c 'cd "$1" && gitolite push -q origin HEAD' _ "$tmp/admin"
-    rm -rf "$tmp" "$GIT_HOME/repositories/testing.git"
+    # Already there if only the marker is missing: keep it, it may have been
+    # changed since.
+    if ! in_admin_repo conf/roles.conf; then
+        log "installing initial gitolite.conf"
+        tmp=$(as_git mktemp -d)
+        as_git git clone -q "$admin_repo" "$tmp/admin"
+        for f in gitolite.conf roles.conf; do
+            sed "s/@ADMIN@/$name/g" "$SHARE/$f" |
+                as_git tee "$tmp/admin/conf/$f" >/dev/null
+        done
+        as_git git -C "$tmp/admin" add conf
+        as_git git -C "$tmp/admin" commit -q -am "Initial config for coo-dataserver"
+        as_git sh -c 'cd "$1" && gitolite push -q origin HEAD' _ "$tmp/admin"
+        rm -rf "$tmp"
+    fi
+    if is_empty_repo "$GIT_HOME/repositories/testing.git"; then
+        rm -rf "$GIT_HOME/repositories/testing.git"
+    fi
     as_git touch "$marker"
 fi
 
