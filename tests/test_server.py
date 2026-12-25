@@ -354,6 +354,12 @@ class ServerTest(unittest.TestCase):
         out = S.admin.ssh("roles", "add", "carol", "uploaders").stdout
         self.assertRegex(out, r"creators\s+admin alice")
         self.assertRegex(out, r"uploaders\s+admin carol")
+        # a '.' in a name is just a '.': j-smith keeps the role
+        for name in ("j.smith", "j-smith"):
+            S.admin.ssh("roles", "add", name, "uploaders")
+        out = S.admin.ssh("roles", "del", "j.smith", "uploaders").stdout
+        self.assertRegex(out, r"(?m)^uploaders\s+admin carol j-smith\s*$")
+        S.admin.ssh("roles", "del", "j-smith", "uploaders")
         p = S.admin.ssh("roles", "add", "alice", "wizards", check=False)
         self.assertIn("unknown role", p.stdout)
 

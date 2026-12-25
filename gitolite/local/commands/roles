@@ -58,7 +58,8 @@ old=$(members "$role")
 if [ "$cmd" = add ]; then
     new=$(printf '%s\n%s\n' "$old" "$user" | sed '/^$/d' | sort -u)
 else
-    new=$(printf '%s\n' "$old" | grep -vx -- "$user" || true)
+    # -F: names may contain '.', which must not match other characters
+    new=$(printf '%s\n' "$old" | grep -vxF -- "$user" || true)
 fi
 if [ "$new" = "$old" ]; then
     echo "no change"
