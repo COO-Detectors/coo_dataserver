@@ -73,6 +73,9 @@ EXPOSE 22
 # builds pass `git describe` or leave it as "dev"). Last, so changing it
 # doesn't invalidate the cached layers above.
 ARG VERSION=dev
+# This RUN is what makes a new version take effect: podman's build cache
+# notices a changed build arg for RUN, but reuses old LABEL and ENV layers.
+RUN echo "$VERSION" > /etc/coo-dataserver-version
 LABEL org.opencontainers.image.version=$VERSION
 ENV COO_DATASERVER_VERSION=$VERSION
 
