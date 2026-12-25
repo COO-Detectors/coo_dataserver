@@ -287,6 +287,22 @@ class TestCreate(WithTools):
             r.ran("git", "symbolic-ref", "HEAD", "refs/heads/main"), 0)
         self.assertIn("main", r.calls[r.ran("git", "push")][0])
 
+    def test_confirm(self):
+        target = self.tmp / "new"
+        (target / "sub").mkdir(parents=True)
+        (target / "a.bin").write_bytes(b"x" * 1500)
+        (target / "sub" / "b.bin").write_bytes(b"x" * 500)
+        td, r = make()
+        asked = []
+        self.assertIsNone(td.create("new", target,
+                                    confirm=lambda w: asked.append(w)))
+        self.assertIn("2 files, 2.0 kB", asked[0])
+        self.assertIn(str(target.resolve()), asked[0])
+        self.assertEqual(r.ran("git", "init"), -1)      # nothing touched
+        self.assertFalse((target / ".gitattributes").exists())
+        self.assertIsNotNone(td.create("new", target, confirm=lambda w: True))
+        self.assertGreaterEqual(r.ran("git", "push"), 0)
+
     def test_needs_identity(self):
         td, r = make(config={"user.name": None})
         del r.cfg["user.name"]

@@ -712,6 +712,19 @@ class ServerTest(unittest.TestCase):
             alice = buttons("alice", S.users["alice"].path("run7"))
             self.assertEqual((alice["Create"], alice["Update"]), ("on", "on"))
             self.assertEqual(bob["Checkout"], "on")
+
+            # Create asks first; Cancel leaves the folder as it was
+            d = S.users["alice"].path("not-yet")
+            d.mkdir()
+            (d / "a.txt").write_text("a\n")
+            probe.write_text(GUI_CREATE_PROBE)
+            out = run([sys.executable, str(probe), str(d)],
+                      env=dict(S.users["alice"].env, DISPLAY=display)).stdout
+            self.assertIn("QUESTION", out)
+            self.assertIn(str(d), out)
+            self.assertIn("1 file, 2 bytes", out)
+            self.assertIn("cancelled; nothing was changed", out)
+            self.assertEqual([x.name for x in d.iterdir()], ["a.txt"])
         finally:
             xvfb.terminate()
             xvfb.wait()
@@ -739,6 +752,49 @@ def probe(self, n=0):
                       "GREY" if w.instate(["disabled"]) else "on")
         self.destroy()
     self.after(8000, dump)
+    real(self)
+tk.Tk.mainloop = probe
+from tdata.gui import main
+main()
+'''
+
+
+GUI_CREATE_PROBE = r'''
+# Press Create for FOLDER in tdata's window, print the question, cancel it,
+# print the log.
+import sys, tkinter as tk
+from tkinter import ttk
+folder = sys.argv[1]
+real = tk.Tk.mainloop
+def walk(w):
+    yield w
+    for c in w.winfo_children():
+        yield from walk(c)
+def button(top, text):
+    return next(w for w in walk(top)
+                if isinstance(w, ttk.Button) and w.cget("text") == text)
+def probe(self, n=0):
+    entries = [w for w in walk(self) if isinstance(w, ttk.Entry)]
+    for w, text in ((entries[1], "not-yet"), (entries[2], folder)):
+        w.delete(0, "end"); w.insert(0, text)
+    self.after(500, button(self, "Create").invoke)
+    tries = [0]
+    def answer():
+        tries[0] += 1
+        tops = [w for w in walk(self) if isinstance(w, tk.Toplevel)]
+        if not tops:
+            return self.after(500, answer) if tries[0] < 60 else self.destroy()
+        for w in walk(tops[0]):
+            if isinstance(w, ttk.Label):
+                print("QUESTION", w.cget("text"))
+        button(tops[0], "Cancel").invoke()
+        self.after(2000, finish)
+    def finish():
+        for w in walk(self):
+            if isinstance(w, tk.Text):
+                print(w.get("1.0", "end"))
+        self.destroy()
+    self.after(1000, answer)
     real(self)
 tk.Tk.mainloop = probe
 from tdata.gui import main

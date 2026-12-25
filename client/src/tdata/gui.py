@@ -78,34 +78,44 @@ def gui():
             raise TdataError("enter a dataset name")
         return name.get().strip()
 
-    def ask_download(what):
-        """Called from the worker thread: ask in the window, wait."""
-        done, answer = threading.Event(), ["no"]
+    def ask(title, text, choices):
+        """Called from the worker thread: ask in the window, wait. choices
+        are (button text, answer); closing the question gives the last."""
+        cancel = choices[-1][1]
+        done, answer = threading.Event(), [cancel]
 
         def show():
             w = tk.Toplevel(root)
-            w.title("Download data?")
+            w.title(title)
             w.transient(root)
-            ttk.Label(w, text=what + "\n\nDownload it now?", wraplength=440,
-                      padding=12).pack()
+            ttk.Label(w, text=text, wraplength=440, padding=12).pack()
             bf = ttk.Frame(w, padding=(12, 0, 12, 12))
             bf.pack()
 
             def pick(a):
                 answer[0] = a
                 w.destroy()
-            ttk.Button(bf, text="Download", command=lambda: pick("yes")
-                       ).pack(side="left", padx=4)
-            ttk.Button(bf, text="Download, don't ask again",
-                       command=lambda: pick("always")).pack(side="left", padx=4)
-            ttk.Button(bf, text="File names only", command=lambda: pick("no")
-                       ).pack(side="left", padx=4)
-            w.protocol("WM_DELETE_WINDOW", lambda: pick("no"))
+            for label, a in choices:
+                ttk.Button(bf, text=label, command=lambda a=a: pick(a)
+                           ).pack(side="left", padx=4)
+            w.protocol("WM_DELETE_WINDOW", lambda: pick(cancel))
             w.bind("<Destroy>", lambda e: e.widget is w and done.set())
+            w.wait_visibility()     # X11 refuses a grab before that
             w.grab_set()
         root.after(0, show)
         done.wait()
         return answer[0]
+
+    def ask_download(what):
+        return ask("Download data?", what + "\n\nDownload it now?",
+                   [("Download", "yes"),
+                    ("Download, don't ask again", "always"),
+                    ("File names only", "no")])
+
+    def ask_create(what):
+        return ask("Create dataset?", what + "\n\nOn macOS and Linux, big "
+                   "files in this folder become read-only.",
+                   [("Create dataset", True), ("Cancel", False)])
 
     def do_checkout():
         # Folder is where the dataset goes: an existing parent gets a
@@ -119,7 +129,8 @@ def gui():
 
     actions = [
         ("Create", lambda: td.create(need_name(), folder.get(),
-                                     message.get() or None)),
+                                     message.get() or None,
+                                     confirm=ask_create)),
         ("Checkout", do_checkout),
         ("Pull", lambda: td.pull(folder.get())),
         ("Update", lambda: td.update(folder.get(), message.get() or None)),
