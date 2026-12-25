@@ -407,6 +407,7 @@ instead.
 | `git-annex is not installed` | Install it (section 2), then open a new terminal. |
 | `there already is a dataset ...` (from `create`) | The name is taken. Choose another, or use `tdata checkout` and `tdata update` to change that dataset. |
 | `The dataset isn't complete yet` (from `create`) | It stopped part-way; the lines above say why. Fix that, then run the same `tdata create` again. |
+| `these subfolders are git repositories ...` (from `create` or `update`) | git can't store one repository's files inside another, so they wouldn't be sent. Move the subfolder out (and publish it as its own dataset if you like), or add it to `.gitignore` to leave it out. If it's only downloaded code whose history you don't need, you can delete its `.git` folder instead. **Never do that to a dataset**: its big files are stored in there. |
 | `... may not create datasets` | You're not a creator; ask the admin (section 4). |
 | `... can only read DATASET` | You can't send updates to that dataset; ask the admin or the dataset's owner. Your changes are still in your folder, untouched. |
 | `autocreate denied` or `DENIED by existence` | There's no dataset with that name. Check the spelling with `tdata list`. |
@@ -525,7 +526,9 @@ git annex sync --no-content origin
 git annex adjust --unlock            # Windows only
 ```
 
-`tdata` first checks that the name is free (`ssh -p 2222 git@HOST info`). If
+`tdata` first checks that the name is free (`ssh -p 2222 git@HOST info`), and
+that no subfolder is a git repository itself: git would add only a pointer to
+it, not its files. `tdata update` checks that too. If
 the folder has a `.gitattributes`, don't overwrite it: put the
 `* annex.largefiles=...` line at its top and the other two at its end. To
 continue after an interruption, repeat the commands from the one that failed.
