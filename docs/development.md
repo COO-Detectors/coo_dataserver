@@ -131,8 +131,10 @@ workflow (at the tagged commit), and only if every job passes:
 
 1. builds the server image for linux/amd64 and pushes it to
    `ghcr.io/coo-detectors/coo_dataserver` as `0.2.0`, `0.2` and `latest`;
-2. creates a GitHub release with generated notes and the client wheel and
-   sdist attached.
+2. saves that image (`docker save`, gzip) as
+   `coo_dataserver-image-0.2.0.tar.gz` plus a `.sha256`;
+3. creates a GitHub release with generated notes, and the image file,
+   its checksum and the client wheel and sdist attached.
 
 **Tag format:** semver, `vMAJOR.MINOR.PATCH`, with a hyphen for
 pre-releases: `v0.2.0-alpha.1`, `v0.2.0-beta.1`, `v0.2.0-rc.1`. A
@@ -144,8 +146,10 @@ If a release run fails, fix `main`, then either tag a new version or move
 the tag (`git tag -f -a ...`, `git push --force origin refs/tags/TAG`) if
 nothing was published under it.
 
-The ghcr.io package was made public once by hand (Package settings >
-Change visibility); new packages default to private.
+The ghcr.io package is private: the COO-Detectors organization doesn't
+allow public packages. Pulling it needs a login, so servers load the image
+file attached to each release instead (release files download without a
+login, since the repo is public).
 
 ## Conventions
 

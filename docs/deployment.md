@@ -8,6 +8,7 @@ and datasets.
 - [Quick start (any Linux host)](#quick-start-any-linux-host)
 - [Settings](#settings)
 - [HTTPS](#https)
+- [Getting the server image](#getting-the-server-image)
 - [Synology DiskStation](#synology-diskstation)
 - [Upgrading](#upgrading)
 - [Backups](#backups)
@@ -38,6 +39,9 @@ WEB_URL=https://data.example.org:4443
 SSH_PORT=2222
 IMAGE_TAG=0.1.0
 EOF
+# the server image, from the release (see "Getting the server image"):
+curl -LO https://github.com/COO-Detectors/coo_dataserver/releases/download/v0.1.0/coo_dataserver-image-0.1.0.tar.gz
+docker load -i coo_dataserver-image-0.1.0.tar.gz
 docker compose up -d          # or: podman-compose up -d
 docker compose logs gitolite  # first line shows the version
 ```
@@ -49,8 +53,9 @@ ssh -p 2222 git@data.example.org info    # greets you as 'admin'
 ```
 
 Only `compose.yaml` and `.env` are needed on the server (plus
-`server/Caddyfile` if you use Caddy); the images are
-pulled from `ghcr.io` and Docker Hub. `ADMIN_KEY` is only read on the first
+`server/Caddyfile` if you use Caddy). The server image comes from the
+release file; rclone (and Caddy) are pulled from Docker Hub. `ADMIN_KEY` is
+only read on the first
 start (when `data/git` is empty); later changes go through `ukm`.
 
 The web side listens on `127.0.0.1:8080` until you put HTTPS in front of it.
@@ -107,6 +112,28 @@ a DNS-01 challenge (needs a Caddy build with your DNS provider's plugin), or
 a certificate file renewed by hand (`tls cert.pem key.pem` in the
 Caddyfile).
 
+## Getting the server image
+
+Every release on the
+[releases page](https://github.com/COO-Detectors/coo_dataserver/releases)
+has the server image attached as `coo_dataserver-image-VERSION.tar.gz`
+(about 115 MB), with a `.sha256` checksum. It's the same tested image that's
+published to `ghcr.io/coo-detectors/coo_dataserver:VERSION`, under that
+name, so `compose.yaml` finds it once it's loaded.
+
+- **Release file (no login):** download it and run `docker load -i
+  coo_dataserver-image-VERSION.tar.gz` (podman: `podman load -i ...`), or
+  import it in Container Manager. To check the download first:
+  `sha256sum -c coo_dataserver-image-VERSION.tar.gz.sha256`.
+- **ghcr.io (needs a login):** our GitHub organization doesn't allow
+  public packages, so pulling from ghcr.io needs a GitHub account with
+  access and a classic personal access token with `read:packages`
+  (`docker login ghcr.io`). Then `docker compose pull` works as usual.
+
+Compose only pulls images it doesn't have, so with the image loaded,
+`docker compose up -d` uses it. Without the ghcr.io login, don't run
+`docker compose pull`: it tries to pull the server image too and fails.
+
 ## Synology DiskStation
 
 The DiskStation runs the compose file in **Container Manager** (Docker),
@@ -129,18 +156,23 @@ volumes are btrfs, so web copies share disk blocks with the datasets.
    If existing datasets are going to be brought in, put the project on the
    same volume as them (see
    [bringing in existing repositories](admin-guide.md#bringing-in-existing-repositories)).
-3. **Start it.** Container Manager > Project > Create: choose that folder
-   and the existing `compose.yaml`. It pulls the images and starts them.
-   (Or over ssh: `sudo docker compose up -d` in that folder.)
-4. **Reverse proxy.** Control Panel > Login Portal > Advanced > Reverse
+3. **Load the server image.** Download
+   `coo_dataserver-image-VERSION.tar.gz` from the release that matches
+   `IMAGE_TAG`, then in Container Manager > Image > Import > Add from file,
+   choose it. (Or over ssh: `sudo docker load -i FILE`.)
+4. **Start it.** Container Manager > Project > Create: choose that folder
+   and the existing `compose.yaml`. It uses the loaded server image, pulls
+   rclone from Docker Hub, and starts them. (Or over ssh: `sudo docker
+   compose up -d` in that folder.)
+5. **Reverse proxy.** Control Panel > Login Portal > Advanced > Reverse
    Proxy > Create:
    - Source: HTTPS, host `coo-nas.caltech.edu`, port 4443, HSTS on.
    - Destination: HTTP, `localhost`, port 8080.
 
    Then in Certificate > Settings, assign the certificate to this entry.
-5. **Firewall and router.** Open 4443 (web) and the ssh port (2222) to the
+6. **Firewall and router.** Open 4443 (web) and the ssh port (2222) to the
    outside, and nothing else from this project.
-6. **Check:** `ssh -p 2222 git@coo-nas.caltech.edu info` from your
+7. **Check:** `ssh -p 2222 git@coo-nas.caltech.edu info` from your
    computer, then set your web password (`tdata web-password`) and open
    `https://coo-nas.caltech.edu:4443/`.
 
@@ -149,18 +181,20 @@ Users then run `tdata config server ssh://git@coo-nas.caltech.edu:2222`
 
 ## Upgrading
 
-Releases are published as `ghcr.io/coo-detectors/coo_dataserver:VERSION`
-(see the [releases page](https://github.com/COO-Detectors/coo_dataserver/releases)).
+New versions are on the
+[releases page](https://github.com/COO-Detectors/coo_dataserver/releases).
 
 1. Read the release notes.
-2. Change `IMAGE_TAG` in `.env`.
-3. `docker compose pull && docker compose up -d` (DiskStation: Project >
-   Action > Build, or the same commands over ssh).
-4. Check the version in the first log line: `docker compose logs gitolite`.
+2. Load the new release's image file ([as above](#getting-the-server-image)).
+3. Change `IMAGE_TAG` in `.env` to the new version.
+4. `docker compose up -d` (DiskStation: Project > Action > Build, or the
+   same command over ssh). Also use the new release's `compose.yaml` if it
+   changed.
+5. Check the version in the first log line: `docker compose logs gitolite`.
 
 Each start re-runs `gitolite setup` and checks all web copies, so the first
 start after an upgrade can take a little longer. Roll back by setting the
-previous `IMAGE_TAG`.
+previous `IMAGE_TAG` (its image stays loaded unless you remove it).
 
 The rclone version is pinned in `compose.yaml`; it changes with a new
 `compose.yaml`, not with `IMAGE_TAG`.

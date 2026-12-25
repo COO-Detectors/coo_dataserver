@@ -5,8 +5,11 @@ name: release
 #   2. build the server image (linux/amd64) and push it to
 #      ghcr.io/coo-detectors/coo_dataserver as 0.2.0, 0.2 and latest
 #      (pre-releases such as v0.2.0-rc1 get only their own tag);
-#   3. create a GitHub release with generated notes and the client
-#      package (wheel + sdist) attached.
+#   3. save that image to a file (docker save, gzip) for servers that
+#      can't log in to ghcr.io: our organization doesn't allow public
+#      packages, but release files download without a login;
+#   4. create a GitHub release with generated notes, and the image file,
+#      its checksum and the client package (wheel + sdist) attached.
 # Versions come from the tag everywhere: the image tags, its version label
 # and start-up log line (VERSION build arg), and the client package
 # (setuptools-scm). Nothing to bump by hand.
@@ -58,6 +61,24 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
+      # Exactly the image just pushed, under the name compose.yaml uses,
+      # so 'docker load' on a server is all it takes.
+      - name: Save the image to a file
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ref="$IMAGE:$VERSION"
+          file="coo_dataserver-image-$VERSION.tar.gz"
+          docker pull -q "$ref"
+          docker save "$ref" | gzip -9 > "$file"
+          sha256sum "$file" > "$file.sha256"
+          ls -l "$file"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-image
+          path: coo_dataserver-image-*
+          compression-level: 0     # already gzipped
+          retention-days: 3
 
   github-release:
     needs: image
@@ -71,6 +92,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-image
+          path: dist
       - name: Build the client package
         run: |
           python -m pip install build
@@ -83,6 +108,15 @@ jobs:
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          version="${GITHUB_REF_NAME#v}"
+          file="coo_dataserver-image-$version.tar.gz"
+          cat > notes.md <<EOF
+          Server image: \`$image\` (ghcr.io; needs a login), or the attached
+          \`$file\` (no login needed):
+
+          \`\`\`
+          docker load -i $file        # then IMAGE_TAG=$version in .env
+          \`\`\`
+          EOF
           gh release create "$GITHUB_REF_NAME" dist/* $prerelease \
-            --title "$GITHUB_REF_NAME" --generate-notes \
-            --notes "Server image: \`$image\`"
+            --title "$GITHUB_REF_NAME" --generate-notes --notes-file notes.md
