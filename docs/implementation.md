@@ -286,6 +286,17 @@ Design points:
   noted, `pull` gives `git annex get --auto --batch` the other missing files
   instead of `.`. Files that are back (e.g. after a plain `git annex get`)
   are forgotten. A full copy ignores the list.
+- **Clashes.** If the same small file changed on both sides, `git annex sync`
+  still pushes this side's commits, as `synced/main`, and everybody else's
+  sync then fails on the same conflict. So `_merge` (used by `pull`, `update`
+  and `create`) fetches and does a trial merge (`git merge-tree`, git 2.38 or
+  newer) first, and stops before merging or sending. If a clashing
+  `synced/main` is on the server already, from somebody using git-annex
+  directly, it merges only `main` (`git annex merge origin/main`) and says
+  so. The server deliberately doesn't refuse `synced/main`: plain git-annex
+  must keep working. Files in git-annex can't clash: it keeps both versions
+  (`NAME.variant-XXXX`), and `tdata` lists them. What's left is the moment
+  between the trial merge and the push.
 - **Only `update` and `create` commit.** `pull` syncs with `--no-commit`
   (git-annex would otherwise commit local edits), and stops if git can't
   merge without overwriting them. `status` also counts commits that aren't
@@ -296,10 +307,16 @@ Design points:
   background thread, debounced).
 - **ssh.** gitolite commands use the same ssh as git (`GIT_SSH_COMMAND`, if
   set); `tdata` sets `GIT_ANNEX_USE_GIT_SSH=1` so git-annex does too. The
-  GUI runs ssh in batch mode, so keys with a passphrase must be in an agent.
+  GUI adds `-o BatchMode=yes` to it (if it's OpenSSH), so keys with a
+  passphrase must be in an agent.
 - **Windows.** No symlinks, so git-annex uses an "adjusted unlocked"
   branch. `create` runs `git annex adjust --unlock` when the filesystem is
-  crippled; `clone`/`init` do it automatically for checkouts.
+  crippled; `clone`/`init` do it automatically for checkouts. On such a
+  branch git-annex merges into `main` first and into the files second. If
+  the second step fails (local edits in the way), it still records the merge
+  as done and never brings those changes in. So when a sync fails and the
+  files are as they were, `_merge_with` puts `main`, `refs/basis/adjusted/...` and
+  the adjusted branch back to where they were, and the next one merges again.
 - **Download size.** Before a full `checkout` downloads anything, it adds
   up the sizes in git-annex's keys of the files not present (`git annex
   find --not --in=here --format='${bytesize}\n'`), prints the total, and

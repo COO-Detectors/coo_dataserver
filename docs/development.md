@@ -201,6 +201,11 @@ podman with SELinux on, git-annex 10.20261208 on the client):
 - `pull` leaves local edits uncommitted and intact, also when it can't
   merge; `drop`/`get` in a subfolder; dropped files stay dropped on `pull`
   while new ones arrive; login failures show ssh's message;
+- two users changing the same small file: the second is told how to combine
+  them, nothing is sent and nobody else is held up, also when the clash was
+  left by plain `git annex sync`; both versions of a big file are kept and
+  listed; on an adjusted branch (as on Windows), `pull` after a clash brings
+  everything in;
 - web side: 401 without a login; `tdata web-password` stores bcrypt;
   listings and downloads work; `.git*` hidden; writes refused; HSTS (Caddy);
   rclone's own port bound to 127.0.0.1 only; new files visible within

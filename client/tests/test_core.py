@@ -11,6 +11,8 @@ command and answers from canned responses.
 import io
 import os
 import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,7 +49,7 @@ class FakeRunner(Runner):
     def __init__(self, info=INFO_CREATOR, config=None, toplevel=None,
                  web_only="", refs=("HEAD",), missing="100\n200\n",
                  branch="main", log="", changes="", origin_refs="",
-                 merge_base="", fail=(), others=""):
+                 merge_base="", fail=(), others="", ancestor=False):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
         self.calls = []
@@ -65,6 +67,7 @@ class FakeRunner(Runner):
         self.changes = changes           # 'git status --short'
         self.origin_refs = origin_refs   # what 'git fetch' found
         self.merge_base = merge_base     # history shared with the server
+        self.ancestor = ancestor         # does main have synced/main?
         self.others = others             # 'git ls-files --others -z'
         self.fail = tuple(fail)          # a command that fails
         self.missing = missing           # 'annex find --not --in=here' sizes
@@ -105,6 +108,8 @@ class FakeRunner(Runner):
             result = self.others
         elif args[:2] == ["git", "for-each-ref"]:
             result = self.origin_refs
+        elif args[:3] == ["git", "merge-base", "--is-ancestor"]:
+            return 0 if self.ancestor else 1
         elif args[:2] == ["git", "merge-base"]:
             result = self.merge_base
         elif args[:2] == ["git", "log"]:
@@ -225,6 +230,26 @@ class TestSsh(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "myssh"}, clear=True):
             r = Runner(batch=True)
         self.assertEqual(r.env["GIT_SSH_COMMAND"], "myssh")
+
+    def test_window_never_waits_for_a_passphrase(self):
+        on = " -o BatchMode=yes"
+        win = "C:/Windows/System32/OpenSSH/ssh.exe"
+        for given, want in (
+                (win, win + on),
+                ("C:\\Windows\\OpenSSH\\SSH.EXE",
+                 "C:\\Windows\\OpenSSH\\SSH.EXE" + on),
+                ('"C:/Program Files/Git/usr/bin/ssh.exe" -i k',
+                 '"C:/Program Files/Git/usr/bin/ssh.exe" -i k' + on),
+                ("ssh -i k", "ssh -i k" + on),
+                ("ssh -o batchmode=no", "ssh -o batchmode=no"),
+                ("plink.exe -batch", "plink.exe -batch"),
+                ("", "ssh" + on)):
+            with self.subTest(given=given), mock.patch.dict(
+                    os.environ, {"GIT_SSH_COMMAND": given}, clear=True):
+                self.assertEqual(Runner(batch=True).env["GIT_SSH_COMMAND"],
+                                 want)
+                # a terminal can ask
+                self.assertEqual(Runner().env["GIT_SSH_COMMAND"], given)
 
 
 class TestWebPassword(unittest.TestCase):
@@ -689,6 +714,51 @@ class TestPull(WithTools):
         td.pull(self.tmp)
         self.assertIn("--no-commit", r.calls[r.ran("git", "annex", "sync")][0])
 
+    def test_half_merge_is_undone(self):
+        """Windows: git-annex merged into main but not into the files, and
+        recorded the merge as done all the same."""
+        adjusted = "adjusted/main(unlocked)"
+        main, basis, head = ("refs/heads/main", f"refs/basis/{adjusted}",
+                             f"refs/heads/{adjusted}")
+        old = {main: "a" * 40, basis: "a" * 40, head: "b" * 40}
+        new = {main: "c" * 40, basis: "c" * 40, head: "d" * 40}
+
+        class Annex(FakeRunner):
+            tree = "tree 1"
+
+            def run(self, args, input=None, **kw):
+                super().run(args, input=input, **kw)
+                if args[:3] == ["git", "annex", "sync"]:
+                    self.now, self.tree = dict(new), self.tree_after
+                    raise TdataError("command failed (1)")
+                if args[:2] == ["git", "rev-parse"] and "-q" in args:
+                    return (self.tree if args[-1] == "HEAD^{tree}"
+                            else self.now.get(args[-1], ""))
+                if args[:2] == ["git", "update-ref"]:
+                    words = input.split("\0")
+                    assert words.pop() == ""
+                    while words:
+                        ref, to, before = words[:3]
+                        del words[:3]
+                        ref = ref.removeprefix("update ")
+                        assert self.now[ref] == before
+                        self.now[ref] = to
+                return super().run(args, input=input, **kw)
+
+        for command in ("pull", "update"):
+            for tree, after in (("tree 1", old), ("tree 2", new)):
+                with self.subTest(command=command, tree=tree):
+                    r = Annex(toplevel=self.tmp, branch=adjusted,
+                              changes=" M a.txt\n",
+                              config={"annex.uuid": "u-1",
+                                      "remote.origin.url": "ssh://git@"
+                                      "data.example.org:2222/run42"})
+                    r.now, r.tree_after = dict(old), tree
+                    with self.assertRaises(TdataError):
+                        getattr(Tdata(r), command)(self.tmp)
+                    # files that did move on match the new records
+                    self.assertEqual(r.now, after)
+
     def test_blocked_by_local_changes(self):
         class Blocked(FakeRunner):
             def run(self, args, **kw):
@@ -701,8 +771,126 @@ class TestPull(WithTools):
                             changes=changes)
                 with self.assertRaises(TdataError) as e:
                     Tdata(r).pull(self.tmp)
-                self.assertEqual("tdata update" in str(e.exception), hint)
+                self.assertEqual("undo them here" in str(e.exception), hint)
                 self.assertEqual(r.ran("git", "annex", "get"), -1)
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestClashes(WithTools):
+    """The trial merge, with real git; git-annex's files are made by hand."""
+
+    def git(self, *args, input=None):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1")
+        for who in ("AUTHOR", "COMMITTER"):
+            env[f"GIT_{who}_NAME"] = "t"
+            env[f"GIT_{who}_EMAIL"] = "t@example.org"
+        return subprocess.run(["git", *args], cwd=self.tmp, env=env,
+                              input=input, capture_output=True,
+                              check=True).stdout.decode().strip()
+
+    def commit(self, files, *parents):
+        """files: {name: text, ("link", key) or ("pointer", key)}"""
+        tree = b""
+        for name, what in files.items():
+            mode = "100644"
+            if what[0] == "link":
+                mode, what = "120000", f".git/annex/objects/x/{what[1]}"
+            elif what[0] == "pointer":
+                what = f"/annex/objects/{what[1]}\n"
+            blob = self.git("hash-object", "-w", "--stdin",
+                            input=what.encode())
+            tree += f"{mode} blob {blob}\t{name}\0".encode()
+        tree = self.git("mktree", "-z", input=tree)
+        return self.git("commit-tree", tree, "-m", "x",
+                        *(y for p in parents for y in ("-p", p)))
+
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q")
+
+    def test_what_clashes(self):
+        k1, k2, k3 = (("link", k) for k in ("K1", "K2", "K3"))
+        p1, p3 = ("pointer", "K1"), ("pointer", "K3")
+        for name, base, ours, theirs, want in (
+                ("nothing", "a", "a", "a", ({}, {})),
+                ("only theirs", "a", "a", "b", ({}, {})),
+                ("the same change", "a", "b", "b", ({}, {})),
+                ("small", "a", "b", "c", ({"f x": True}, {})),
+                ("small, deleted there", "a", "b", None, ({"f x": False}, {})),
+                ("small, new on both", None, "b", "c", ({"f x": True}, {})),
+                ("big", k1, k2, k3, ({}, {"f x": True})),
+                # on an adjusted branch all big files differ from main's
+                ("big, only theirs", k1, p1, k2, ({}, {})),
+                ("big, unlocked", k1, p3, k2, ({}, {"f x": True})),
+                ("big, deleted there", k1, p1, None, ({}, {})),
+                ("small became big", "a", "b", k2, ({}, {"f x": True}))):
+            with self.subTest(name):
+                def tree(x, **more):
+                    return {**({} if x is None else {"f x": x}), "g": "g",
+                            **more}
+                b = self.commit(tree(base))
+                o = self.commit(tree(ours, o="o"), b)
+                t = self.commit(tree(theirs, t="t"), b)
+                self.assertEqual(
+                    Tdata(Runner(out=lambda line: None))._clashes(
+                        self.tmp, o, t), want)
+
+    def test_unknown_commit(self):
+        b = self.commit({"f": "f"})
+        self.assertEqual(Tdata(Runner(out=lambda line: None))._clashes(
+            self.tmp, b, "nosuch"), ({}, {}))
+
+    def pull(self, clashes, command="pull", **kw):
+        r = FakeRunner(toplevel=self.tmp, refs=(
+            "HEAD", "refs/remotes/origin/main",
+            "refs/remotes/origin/synced/main"), config={
+                "annex.uuid": "u-1", "remote.origin.url":
+                "ssh://git@data.example.org:2222/run42"}, **kw)
+        td = Tdata(r)
+        td._clashes = lambda d, *pair: clashes.get(pair, ({}, {}))
+        try:
+            getattr(td, command)(self.tmp)
+        except TdataError as e:
+            return r, str(e)
+        return r, None
+
+    def test_stops_before_merging_or_sending(self):
+        ours = ("HEAD", "origin/main")
+        for command in ("pull", "update"):
+            r, error = self.pull({ours: ({"a b": True, "gone": False}, {})},
+                                 command)
+            self.assertIn('git checkout origin/main -- "a b"', error)
+            self.assertIn('  gone   (deleted on the server)', error)
+            # nothing after the commands: they get pasted
+            self.assertIn('git rm -q -- "gone"\n', error)
+            for step in ("sync", "merge", "copy", "get"):
+                self.assertEqual(r.ran("git", "annex", step), -1, step)
+        # git-annex keeps both versions of big files
+        r, error = self.pull({ours: ({}, {"big": True})})
+        self.assertIsNone(error)
+        self.assertGreater(r.ran("git", "annex", "sync"), -1)
+
+    def test_unmerged_changes_from_plain_git_annex(self):
+        for pair in (("origin/main", "origin/synced/main"),
+                     ("HEAD", "origin/synced/main")):
+            clashes = {pair: ({"x": True}, {})}
+            r, error = self.pull(clashes)
+            self.assertIsNone(error)
+            self.assertIn("waiting on the server", r.output())
+            self.assertGreater(
+                r.ran("git", "annex", "merge", "origin/main"), -1)
+            self.assertEqual(r.ran("git", "annex", "sync"), -1)
+            # merged on the server, but this copy hasn't caught up yet
+            r, error = self.pull(clashes, ancestor=True)
+            self.assertIsNone(error)
+            self.assertNotIn("waiting", r.output())
+            self.assertGreater(r.ran("git", "annex", "sync"), -1)
+            # 'merge' doesn't resolve clashes of big files
+            clashes["HEAD", "origin/main"] = ({}, {"big": True})
+            r, error = self.pull(clashes)
+            self.assertIn("  big\n", error)
+            self.assertEqual(r.ran("git", "annex", "merge"), -1)
 
 
 class TestGetDrop(WithTools):
@@ -741,8 +929,10 @@ class TestUpdate(WithTools):
         td, r = self.dataset(INFO_CREATOR)
         td.update(self.tmp, "m")
         copy = r.ran("git", "annex", "copy", "--to", "origin")
-        sync = r.ran("git", "annex", "sync")
-        self.assertTrue(0 <= copy < sync, "content must go before the push")
+        merge = r.ran("git", "annex", "sync", "--no-commit", "--no-push")
+        push = r.ran("git", "annex", "sync", "--no-pull")
+        self.assertTrue(0 <= merge < copy < push,
+                        "content must go before the push")
 
     def test_not_a_dataset(self):
         td, _ = make()

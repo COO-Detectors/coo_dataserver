@@ -35,6 +35,10 @@ CREATING_KEY = "tdata.creating"
 # File in the dataset's .git folder listing what 'drop' removed here, so
 # that 'pull' doesn't download it again.
 DROPPED_FILE = "tdata-dropped.json"
+# Where symlinks don't work (Windows), git-annex checks out a branch of its
+# own, e.g. adjusted/main(unlocked): one commit of its own on top of main.
+ADJUSTED = re.compile(r"adjusted/(.+)\(\w+\)")
+ADJUSTED_COMMIT = "git-annex adjusted branch"
 
 # The rules 'create' puts in .gitattributes. -text: store every file byte
 # for byte. Without it, Git for Windows (core.autocrlf=true) turns LF into
@@ -94,6 +98,16 @@ def folder_size(d):
 # running commands
 # --------------------------------------------------------------------------
 
+def without_prompts(ssh):
+    """The ssh command with BatchMode on, unless it already says something
+    about it or isn't OpenSSH (which might not know the option)."""
+    program = re.match(r"""\s*("[^"]*"|'[^']*'|\S+)""", ssh)
+    name = re.split(r"[/\\]", program.group(1).strip("\"'"))[-1].lower()
+    if name.removesuffix(".exe") != "ssh" or "batchmode" in ssh.lower():
+        return ssh
+    return ssh + " -o BatchMode=yes"
+
+
 def _print(line):
     print(line, flush=True)
 
@@ -105,10 +119,11 @@ class Runner:
         self.out = out
         self.env = dict(os.environ)
         self.env.setdefault("GIT_TERMINAL_PROMPT", "0" if batch else "1")
-        if batch and "GIT_SSH_COMMAND" not in self.env:
+        if batch:
             # No terminal for a passphrase prompt: fail fast instead of
             # hanging. Use ssh-agent (or a key without passphrase).
-            self.env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+            self.env["GIT_SSH_COMMAND"] = without_prompts(
+                self.env.get("GIT_SSH_COMMAND") or "ssh")
         if self.env.get("GIT_SSH_COMMAND") or self.env.get("GIT_SSH"):
             # git-annex ignores GIT_SSH_COMMAND unless told to use it; keep
             # git and git-annex on the same ssh command.
@@ -303,13 +318,164 @@ class Tdata:
             if not head.startswith("adjusted/"):
                 self.r.annex("adjust", "--unlock", cwd=d)
 
+    def _branch(self, d):
+        """The dataset's branch, usually main."""
+        branch = self.r.git("symbolic-ref", "--short", "HEAD", cwd=d,
+                            capture=True, quiet=True, check=False).strip()
+        # adjusted/main(unlocked), on Windows, stands for main
+        m = ADJUSTED.fullmatch(branch)
+        return m.group(1) if m else branch
+
+    def _adjusted_refs(self, d):
+        """On an adjusted branch (Windows): {ref: commit} of what git-annex
+        keeps about it, and the tree of the files. Else None."""
+        def sha(ref):
+            return self.r.git("rev-parse", "--verify", "-q", ref, cwd=d,
+                              capture=True, quiet=True, check=False).strip()
+
+        branch = self.r.git("symbolic-ref", "--short", "HEAD", cwd=d,
+                            capture=True, quiet=True, check=False).strip()
+        m = ADJUSTED.fullmatch(branch)
+        if not m:
+            return None
+        refs = {ref: sha(ref) for ref in (f"refs/heads/{m.group(1)}",
+                                          f"refs/basis/{branch}",
+                                          f"refs/heads/{branch}")}
+        return refs, sha("HEAD^{tree}")
+
+    def _merge(self, d):
+        """Bring the server's changes in; send nothing.
+
+        'git annex sync' alone isn't enough: if the same small file changed
+        on both sides, it still sends this side's version, as synced/main,
+        and then nobody else can sync until somebody merges by hand. So
+        look first, and stop before anything is merged or sent. (It keeps
+        both versions of files in git-annex, so those don't matter.)"""
+        self.r.git("fetch", "-q", "--prune", "origin", cwd=d)
+        branch = self._branch(d)
+        main, synced = f"origin/{branch}", f"origin/synced/{branch}"
+        before = self.r.git("rev-parse", "--verify", "-q", "HEAD", cwd=d,
+                            capture=True, quiet=True, check=False).strip()
+        how = ("sync", "--no-commit", "--no-push", "--no-content", "origin")
+        if self._has(d, f"refs/remotes/{main}"):
+            small, big = self._clashes(d, "HEAD", main)
+            # Changes that somebody sent with plain git-annex and that
+            # still have to be merged by hand: leave them out.
+            if (self._has(d, f"refs/remotes/{synced}")
+                    and self.r.git("merge-base", "--is-ancestor", synced,
+                                   main, cwd=d, quiet=True, check=False) != 0
+                    and (self._clashes(d, main, synced)[0]
+                         or self._clashes(d, "HEAD", synced)[0])):
+                self.r.out(
+                    "note: changes somebody sent with git-annex are waiting "
+                    f"on the server (branch synced/{branch}). They clash with "
+                    "the dataset and aren't included until they are merged")
+                how = ("merge", main)
+                small.update(big)       # this doesn't keep both versions
+            if small:
+                raise TdataError(self._clash_message(d, main, small))
+        self._merge_with(d, *how)
+        added = self.r.git("diff", "--name-only", "--diff-filter=A", "-z",
+                           before, "HEAD", "--", cwd=d, capture=True,
+                           quiet=True, check=False).split("\0")
+        kept = [x for x in added if re.search(r"\.variant-[0-9a-f]+", x)]
+        if kept:
+            self.r.out("note: a big file changed on both sides; every version "
+                       "was kept, under these names:")
+            for name in kept:
+                self.r.out("  " + name)
+
+    def _clashes(self, d, ours, theirs):
+        """Files changed differently in two commits since they parted, from
+        a trial merge that touches nothing: ({small}, {big}), each {name:
+        still exists in theirs}. big: files in git-annex. Finds nothing with
+        a git older than 2.38, which can't do this."""
+        out = self.r.git("merge-tree", "--write-tree", "--no-messages", "-z",
+                         ours, theirs, cwd=d, capture=True, quiet=True,
+                         check=False)
+        files = {}
+        for x in out.split("\0"):
+            m = re.fullmatch(r"(\d{6}) ([0-9a-f]{40,64}) ([123])\t(.+)", x,
+                             re.DOTALL)
+            if m:
+                files.setdefault(m[4], {})[m[3]] = (m[1], m[2])
+        # A file and a link of the same name are listed as f and f~HEAD.
+        for name in list(files):
+            top = name.rpartition("~")[0]
+            if top in files:
+                files[top].update(files.pop(name))
+        small, big = {}, {}
+        for name, sides in files.items():
+            keys = {n: self._annex_key(d, *x) for n, x in sides.items()}
+            if not keys.get("2") and not keys.get("3"):
+                small[name] = "3" in sides
+                continue
+            # On an adjusted branch every big file is stored differently
+            # from main, so compare what's in them.
+            base, us, them = (keys.get(n) or sides.get(n) for n in "123")
+            if us != them and base not in (us, them):
+                big[name] = "3" in sides
+        return small, big
+
+    def _annex_key(self, d, mode, sha):
+        """The git-annex key a link or unlocked file in git stands for."""
+        text = self.r.git("cat-file", "blob", sha, cwd=d, capture=True,
+                          quiet=True, check=False)
+        line = text.partition("\n")[0]
+        if line.startswith("/annex/objects/") or (
+                mode == "120000" and "annex/objects/" in line):
+            return line.rpartition("/")[2]
+        return None
+
+    @staticmethod
+    def _clash_message(d, main, files):
+        return "\n".join(
+            ["these files changed both here and on the server:"]
+            + [f"  {name}" + ("" if there else "   (deleted on the server)")
+               for name, there in sorted(files.items())]
+            + ["Your version is still here; nothing was sent. To combine the "
+               "two, copy your version of these files to somewhere outside "
+               f"the dataset, then run in {d}:"]
+            # Only the command on each line: people paste them.
+            + [f'  git checkout {main} -- "{name}"' if there else
+               f'  git rm -q -- "{name}"'
+               for name, there in sorted(files.items())]
+            + ["  tdata update",
+               "Now you have the server's version. Make your changes to it "
+               "and run 'tdata update' again"])
+
+    def _merge_with(self, d, *command):
+        """Run a git-annex command that merges.
+
+        On an adjusted branch it merges into main first and into the files
+        second. If the second step fails, e.g. because it would overwrite
+        local edits, it still records the merge as done, and later syncs
+        never bring those changes in. So if a sync fails and the files are
+        as they were, put its records back: the next one merges again."""
+        before = self._adjusted_refs(d)
+        try:
+            self.r.annex(*command, cwd=d)
+        except TdataError:
+            after = before and self._adjusted_refs(d)
+            if after and after[1] == before[1] and all(before[0].values()):
+                # -z and one transaction: all of them or none
+                changes = "".join(
+                    f"update {ref}\0{old}\0{after[0][ref]}\0"
+                    for ref, old in before[0].items()
+                    if after[0].get(ref) != old)
+                if changes:
+                    self.r.git("update-ref", "-z", "--stdin", cwd=d,
+                               input=changes, quiet=True)
+            raise
+
     def _send(self, d):
+        self._merge(d)
         # Content first, then git: the server refreshes its web copy when
         # the git push arrives, and by then the content is there.
         self.r.git("config", "--unset", "remote.origin.annex-ignore",
                    cwd=d, check=False, quiet=True)
         self.r.annex("copy", "--to", "origin", ".", cwd=d)
-        self.r.annex("sync", "--no-content", "origin", cwd=d)
+        self.r.annex("sync", "--no-pull", "--no-content", "origin", cwd=d)
 
     # ---- commands ----
 
@@ -707,19 +873,19 @@ class Tdata:
                               check=False).strip()
         if not wanted:
             self.r.annex("wanted", ".", "anything", cwd=d)
-        # --no-commit: getting updates must not record your own changes;
-        # that's what 'update' does.
+        # This doesn't commit: getting updates must not record your own
+        # changes; that's what 'update' does.
         try:
-            self.r.annex("sync", "--no-commit", "--no-push", "--no-content",
-                         "origin", cwd=d)
+            self._merge(d)
         except TdataError as e:
             if not self._changes(d):
                 raise
             raise TdataError(
                 f"{e}\nYou have local changes; they are untouched. If the "
                 "messages say they would be overwritten, the same files also "
-                "changed on the server: send yours with 'tdata update', or "
-                "move them out of the folder, then pull again") from e
+                "changed on the server: copy yours to somewhere outside the "
+                "dataset, undo them here with 'git checkout -- FILE', and "
+                "pull again") from e
         full_copy = self.r.config(FULL_COPY_KEY, cwd=d) == "true"
         # A full copy is there to hold everything.
         missing, dropped = (None, None) if full_copy else self._dropped(d)
@@ -790,19 +956,14 @@ class Tdata:
     def _unsent(self, d):
         """Number of commits made here that the server doesn't have (as of
         the last contact with it)."""
-        branch = self.r.git("symbolic-ref", "--short", "HEAD", cwd=d,
-                            capture=True, quiet=True, check=False).strip()
-        # adjusted/main(unlocked), on Windows, stands for main
-        m = re.fullmatch(r"adjusted/(.+)\(\w+\)", branch)
-        if m:
-            branch = m.group(1)
+        branch = self._branch(d)
         # Merges and git-annex's own commits aren't anybody's changes. The
         # prefix tells commits from an error message (no such branch).
         out = self.r.git("log", "--no-merges", "--format=commit:%s",
                          f"refs/remotes/origin/{branch}..HEAD", "--", cwd=d,
                          capture=True, quiet=True, check=False)
         return len([x for x in out.splitlines() if x.startswith("commit:")
-                    and x != "commit:git-annex adjusted branch"])
+                    and x != "commit:" + ADJUSTED_COMMIT])
 
     def update(self, folder=None, message=None):
         d = self.dataset_dir(folder)
