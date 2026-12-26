@@ -475,7 +475,32 @@ class Tdata:
         self.r.git("config", "--unset", "remote.origin.annex-ignore",
                    cwd=d, check=False, quiet=True)
         self.r.annex("copy", "--to", "origin", ".", cwd=d)
-        self.r.annex("sync", "--no-pull", "--no-content", "origin", cwd=d)
+        sync = ("sync", "--no-pull", "--no-content", "origin")
+        rc = self.r.annex(*sync, cwd=d, check=False)
+        if rc == 0:
+            return
+        # git-annex from early 2024 and before also fails if only its extra
+        # copy, synced/main, was refused: that happens while somebody else's
+        # clashing changes wait there. Look at what the server has now.
+        if not self._arrived(d):
+            raise TdataError(f"command failed ({rc}): git annex sync ...")
+        self.r.out("note: everything was sent. git-annex only failed to "
+                   "update its extra copy of the branch on the server")
+
+    def _arrived(self, d):
+        """Does the server have all commits and git-annex's records?"""
+        def has(theirs, ours):
+            return self.r.git("merge-base", "--is-ancestor", ours, theirs,
+                              cwd=d, quiet=True, check=False) == 0
+
+        if self.r.git("fetch", "-q", "--prune", "origin", cwd=d,
+                      check=False) != 0:
+            return False
+        branch = self._branch(d)
+        return (has(f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")
+                and any(has(f"refs/remotes/origin/{x}",
+                            "refs/heads/git-annex")
+                        for x in ("git-annex", "synced/git-annex")))
 
     # ---- commands ----
 

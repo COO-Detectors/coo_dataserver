@@ -893,6 +893,64 @@ class TestClashes(WithTools):
             self.assertEqual(r.ran("git", "annex", "merge"), -1)
 
 
+class TestSendFails(WithTools):
+    """'git annex sync' fails: did everything arrive anyway? (real git)"""
+
+    def git(self, *args, cwd=None):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@x",
+                        *args], cwd=cwd or self.tmp / "d", check=True,
+                       capture_output=True)
+
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q", "--bare", "server", cwd=self.tmp)
+        self.git("init", "-q", "d", cwd=self.tmp)
+        self.git("symbolic-ref", "HEAD", "refs/heads/main")
+        self.git("remote", "add", "origin", str(self.tmp / "server"))
+        self.git("commit", "-q", "--allow-empty", "-m", "1")
+        self.git("branch", "git-annex")
+
+    def send(self, *pushed):
+        """Send, with a sync that pushes only these and then fails."""
+        lines = []
+        td = Tdata(Runner(out=lines.append))
+        td._merge = lambda d: None
+
+        def annex(*args, cwd=None, check=True, **kw):
+            if args[0] != "sync":
+                return 0
+            if pushed:
+                self.git("push", "-q", "origin", *pushed)
+            if check:
+                raise TdataError("sync failed")
+            return 1
+        td.r.annex = annex
+        td._send(self.tmp / "d")
+        return "\n".join(lines)
+
+    def test_everything_arrived(self):
+        self.assertIn("everything was sent", self.send("main", "git-annex"))
+
+    def test_records_arrived_as_synced(self):
+        self.assertIn("everything was sent",
+                      self.send("main", "git-annex:synced/git-annex"))
+
+    def test_something_is_missing(self):
+        for pushed in ((), ("main",), ("git-annex",),
+                       ("main:synced/main", "git-annex")):
+            with self.subTest(pushed):
+                shutil.rmtree(self.tmp / "server")
+                self.git("init", "-q", "--bare", "server", cwd=self.tmp)
+                with self.assertRaises(TdataError):
+                    self.send(*pushed)
+
+    def test_server_has_an_older_version(self):
+        self.send("main", "git-annex")
+        self.git("commit", "-q", "--allow-empty", "-m", "2")
+        with self.assertRaises(TdataError):
+            self.send("git-annex")
+
+
 class TestGetDrop(WithTools):
     def test_paths_are_relative_to_the_folder(self):
         sub = self.tmp / "sub"

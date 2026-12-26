@@ -832,6 +832,11 @@ class ServerTest(unittest.TestCase):
         carol.tdata("-C", "run7", "update")
         (direct / "both.txt").write_text("direct\n")
         alice.git("commit", "-qam", "direct", cwd=direct)
+        # Newer git-annex leaves the server's synced/main behind; older ones
+        # (such as Ubuntu 24.04's) keep it up to date, and then the server
+        # refuses the clash. Behind here, so it arrives with any version.
+        S.server_git("run7", "update-ref", "refs/heads/synced/main",
+                     alice.git("rev-parse", "HEAD~1", cwd=direct).stdout.strip())
         p = alice.git("annex", "sync", "--no-content", cwd=direct, check=False)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertNotEqual(waiting(), "")

@@ -294,7 +294,10 @@ Design points:
   `synced/main` is on the server already, from somebody using git-annex
   directly, it merges only `main` (`git annex merge origin/main`) and says
   so. The server deliberately doesn't refuse `synced/main`: plain git-annex
-  must keep working. Files in git-annex can't clash: it keeps both versions
+  must keep working. While such a branch waits there, `sync` with an older
+  git-annex (such as 10.20240129) reports a failure although everything
+  except its extra copy, `synced/main`, arrived; `_send` then checks what the
+  server has. Files in git-annex can't clash: it keeps both versions
   (`NAME.variant-XXXX`), and `tdata` lists them. What's left is the moment
   between the trial merge and the push.
 - **Only `update` and `create` commit.** `pull` syncs with `--no-commit`
