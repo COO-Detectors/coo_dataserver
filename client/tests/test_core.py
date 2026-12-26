@@ -936,11 +936,14 @@ class TestSendFails(WithTools):
                       self.send("main", "git-annex:synced/git-annex"))
 
     def test_something_is_missing(self):
-        for pushed in ((), ("main",), ("git-annex",),
-                       ("main:synced/main", "git-annex")):
+        for i, pushed in enumerate((
+                (), ("main",), ("git-annex",),
+                ("main:synced/main", "git-annex"))):
             with self.subTest(pushed):
-                shutil.rmtree(self.tmp / "server")
-                self.git("init", "-q", "--bare", "server", cwd=self.tmp)
+                # a new server each time (Windows can't delete git's files)
+                server = self.tmp / f"server{i}"
+                self.git("init", "-q", "--bare", str(server), cwd=self.tmp)
+                self.git("remote", "set-url", "origin", str(server))
                 with self.assertRaises(TdataError):
                     self.send(*pushed)
 
