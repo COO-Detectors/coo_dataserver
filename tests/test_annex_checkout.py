@@ -1,8 +1,9 @@
 """Tests of server/annex-checkout on its own: which folders in the web root
-it may change or delete.
+it may change or delete, and which ones count as plain data (web-only).
 
 Needs only bash, perl, git and util-linux (flock, setsid): no containers and no
-git-annex, because the test datasets are plain git repositories.
+git-annex: the test datasets are plain git repositories, and one test uses a
+stand-in for git-annex.
 """
 
 import os
@@ -12,7 +13,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[1] / "server" / "annex-checkout"
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "server" / "annex-checkout"
+WEB_ONLY = REPO / "gitolite" / "local" / "commands" / "web-only"
+
+# Stands in for git-annex: big.bin's content is on the server, and 'get'
+# fails while the file 'broken' exists.
+FAKE_ANNEX = """#!/bin/sh
+echo "$1" >> "$HOME/annex-calls"
+case $1 in
+    init) git config annex.uuid here ;;
+    get) [ -e "$HOME/broken" ] && { echo "no space left"; exit 1; }
+         touch .git/have ;;
+    find) [ -e .git/have ] || echo big.bin ;;
+esac
+"""
 
 
 def setUpModule():
@@ -33,7 +48,7 @@ class WebCopyTest(unittest.TestCase):
         settings.write_text(f"WWW_ROOT={self.www}\n"
                             f"REPO_BASE={self.repos}\n"
                             f"STATE_DIR={self.tmp / 'state'}\n"
-                            "SHARE_DEFAULT=true\n")
+                            "SHARE_DEFAULT=true\nWEB_URL=https://web\n")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith("GIT_")}
         self.env.update(HOME=str(self.tmp), COO_DATASERVER_ENV=str(settings),
@@ -79,6 +94,48 @@ class WebCopyTest(unittest.TestCase):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
         return f
+
+    # ---- git-annex content ----
+
+    def test_failed_download_is_retried(self):
+        annex = self.tmp / "bin" / "git-annex"
+        annex.parent.mkdir()
+        annex.write_text(FAKE_ANNEX)
+        annex.chmod(0o755)
+        self.env["PATH"] = f"{annex.parent}:{self.env['PATH']}"
+        calls = self.tmp / "annex-calls"
+        broken = self.tmp / "broken"
+        broken.touch()
+        self.push("run1", a="1")
+        self.git("--git-dir", self.repos / "run1.git", "branch", "git-annex",
+                 "main")
+        out = self.worker("all")
+        self.assertIn("no space left", out)
+        self.assertIn("no content for 1 file(s), will try again: big.bin", out)
+        self.assertTrue((self.www / "run1/a.txt").exists())
+        broken.unlink()
+        self.assertNotIn("ERROR", self.worker("all"))   # nothing was pushed
+        self.assertTrue((self.www / "run1/.git/have").exists())
+        calls.unlink()
+        self.worker("all")                              # nothing left to do
+        self.assertFalse(calls.exists())
+
+    # ---- plain folders ----
+
+    def test_web_only_lists_plain_folders(self):
+        for name in ("run1", "beam/run2", "deep/x/run3", "mixed/run4"):
+            self.push(name, a="1")
+        self.worker("all")
+        self.plain("photos/a.txt")
+        self.git("init", "-q", self.www / "code/tool")       # not a dataset
+        self.plain("code/tool/a.txt")
+        self.git("init", "-q", self.www / "own")
+        self.plain("mixed/notes/b c.txt")
+        (self.www / "empty").mkdir()
+        out = self.cmd("sh", WEB_ONLY)
+        self.assertEqual(out.splitlines(), [
+            f"{x}\thttps://web/{x}/"
+            for x in ("code", "empty", "mixed", "own", "photos")])
 
     # ---- the normal life of a web copy ----
 

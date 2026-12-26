@@ -919,6 +919,9 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(S.annex_reachable(alice, "run7/calib"))
         resync()
         self.assertEqual(text("photos/code/data.txt"), "keep\n")
+        web = alice.ssh("web-only").stdout      # still listed, run7 isn't
+        self.assertIn(f"photos\t{WEB_URL}/photos/", web)
+        self.assertNotIn("run7", web)
         self.assertEqual(text("run7/calib/c.txt"), "calib\n")
         self.assertEqual(text("run7/notes.txt"), "cosmic run 7\n")
 
@@ -933,6 +936,38 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(text("Old_Run_1/a.txt"), "keep\n")
         alice.git("ls-remote",          # the dataset itself still works
                   f"ssh://git@localhost:{S.ssh_port}/Old_Run_1")
+
+    def test_17c_missing_web_content_is_fetched_later(self):
+        """The web copy can't read a dataset's content for a while; the next
+        re-sync fetches it, although nothing was pushed."""
+        alice = S.users["alice"]
+        d = alice.path("retry")
+        d.mkdir()
+        (d / "r.bin").write_bytes(os.urandom(100_000))
+        alice.tdata("create", "retry", "retry")
+        web = "/data/www/retry"
+
+        def there(path):
+            return S.exec("test", "-e", f"{web}/{path}",
+                          check=False).returncode == 0
+
+        def resync():
+            return S.exec("annex-checkout", "all").stdout
+
+        wait_for(lambda: there("r.bin"), 60, "the web copy")
+        S.server_git("retry", "config", "httpshare.enabled", "false")
+        wait_for(lambda: (resync(), not there(""))[1], 60, "it to go away")
+        objects = "/data/git/repositories/retry.git/annex/objects"
+        S.exec("chmod", "000", objects)
+        try:
+            S.server_git("retry", "config", "httpshare.enabled", "true")
+            self.assertIn("no content for 1 file(s), will try again: r.bin",
+                          resync())
+        finally:
+            S.exec("chmod", "755", objects)
+        self.assertFalse(there("r.bin"))
+        self.assertNotIn("ERROR", resync())
+        self.assertTrue(there("r.bin"))
 
     # ---- GUI (needs Xvfb and Tkinter) ----
 

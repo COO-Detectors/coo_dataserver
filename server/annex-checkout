@@ -178,7 +178,7 @@ publishable() {
 }
 
 refresh() {
-    local bare="$REPO_BASE/$REPO.git" co="$WWW_ROOT/$REPO" ref commit
+    local bare="$REPO_BASE/$REPO.git" co="$WWW_ROOT/$REPO" ref commit missing rc=0
     if [ ! -d "$bare" ]; then
         is_ours "$REPO" && { log "repo is gone, removing checkout"; remove_checkout; }
         rm -f "$STATE_DIR/fingerprint/$(key_of "$REPO")" \
@@ -230,6 +230,15 @@ refresh() {
         # Files whose content the server does not have yet stay missing
         # (broken links -> 404) until a later push delivers them.
         git annex get -q --from origin . 2>&1 | grep -v '^$' | sed 's/^/  /'
+        # Failing for content the server does have makes the next 'all' try
+        # again; otherwise it would wait for the next change to the repo.
+        if ! missing=$(git annex find --not --in=here --in=origin .); then
+            log "ERROR: could not check for missing content; will try again"
+            rc=1
+        elif [ -n "$missing" ]; then
+            log "ERROR: no content for $(wc -l <<< "$missing") file(s), will try again: $(head -n 1 <<< "$missing") ..."
+            rc=1
+        fi
         # Content no branch uses any more (old versions). The bare repo keeps
         # it; this only tidies the web copy, and the scan is the slow part
         # of a refresh, so do it rarely.
@@ -243,7 +252,7 @@ refresh() {
         fi
     fi
     log "checkout at $(git rev-parse --short HEAD) ($ref)"
-    return 0
+    return $rc
 }
 
 # Refresh REPO, coalescing concurrent requests via the pending flag.

@@ -6,11 +6,21 @@
 . "${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}"
 [ "${1:-}" = -h ] && { sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0; }
 cd "$WWW_ROOT" || exit 1
+export REPO_BASE
+# Is this folder a dataset's web copy? (the same rule as in annex-checkout)
+web_copy='[ -d "$1/.git" ] && [ "$(git config --file "$1/.git/config" \
+    --get remote.origin.url 2>/dev/null)" = "$REPO_BASE/$1.git" ]'
 for d in */; do
     d=${d%/}
     [ -d "$d" ] || continue
-    # Datasets have .git; folders that only group datasets have .git below.
-    [ -e "$d/.git" ] && continue
-    ls -d "$d"/*/.git >/dev/null 2>&1 && continue
+    # Skip web copies and folders that hold nothing but web copies. A .git of
+    # any other kind is part of somebody's plain data.
+    plain=$(find "$d" -type d -exec sh -c "$web_copy" sh {} \; -prune -o \
+        ! -type d -print -quit 2>/dev/null)
+    if [ -z "$plain" ]; then
+        copy=$(find "$d" -type d -exec sh -c "$web_copy" sh {} \; \
+            -print -quit 2>/dev/null)
+        [ -n "$copy" ] && continue
+    fi
     printf '%s\t%s/%s/\n' "$d" "$WEB_URL" "$d"
 done
