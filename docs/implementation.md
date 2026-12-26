@@ -48,16 +48,8 @@ build arg, default 45) with Fedora's `gitolite3`, `git-annex`,
 
 - `gitolite/` is copied to `/usr/local/share/coo-dataserver/`; its `local/`
   folder is gitolite's `LOCAL_CODE` (our commands, hooks, triggers).
-- gitolite's `ukm` command is downloaded from upstream's `contrib/` (Fedora
-  doesn't package it), pinned to the same gitolite release Fedora ships
-  (`GITOLITE_VERSION`, currently v3.6.15).
-- gitolite's `htpasswd` command is downloaded from the same release with one
-  change: MD5 (`-mb`) becomes bcrypt (`-Bb`). The build fails if upstream's
-  line ever changes, so the patch can't silently not apply.
-- gitolite's `git-annex-shell` wrapper is patched the same way, to pass
-  git-annex the repo's full folder name (`run1.git`, not `run1`). Otherwise
-  creating `run1/calib` makes a folder `run1` that hides `run1.git` from
-  git-annex.
+- Three more commands come from gitolite itself; see
+  [Commands taken from gitolite](#commands-taken-from-gitolite).
 - [server/entrypoint.sh](../server/entrypoint.sh) runs as PID 1 under tini.
   On every start it:
   1. creates the `data/` folders and sshd host keys (first start), and
@@ -142,6 +134,25 @@ letters, digits, `_`, `.`, `-`, `+` and `/`, starting with a letter or digit
 | `hooks/common/post-receive` | repo hook | after every push: if the git-annex branch changed, untrusts new copies (`/usr/local/bin/annex-untrust-new`); then queues a web-copy refresh |
 | `hooks/common/post-update-annex` | repo hook | same, when git-annex records new content (e.g. `git annex copy --to` with no push) |
 | `triggers/annex-checkout-all` | POST_COMPILE trigger | after a gitolite-admin push (and at start), refreshes all changed repos in the background |
+
+### Commands taken from gitolite
+
+The image build adds three of gitolite's commands to `local/commands/`. A
+command there is used instead of gitolite's own.
+
+| Command | From | Change |
+|---|---|---|
+| `ukm` | downloaded from gitolite's `contrib/`, which Fedora doesn't package | none |
+| `htpasswd` | Fedora's `gitolite3` package | [patch](../gitolite/patches/htpasswd.patch): MD5 (`-mb`) becomes bcrypt (`-Bb`) |
+| `git-annex-shell` | Fedora's `gitolite3` package | [patch](../gitolite/patches/git-annex-shell.patch): passes git-annex the repo's full folder name (`run1.git`, not `run1`); otherwise creating `run1/calib` makes a folder `run1` that hides `run1.git` from git-annex |
+
+- **The patches** are applied with `git apply`, which fails the build if the
+  lines around a change differ. After a gitolite update that does this, make
+  the change again on the new file and save the new diff.
+- **The `ukm` download** is retried for about a minute and must match a
+  checksum. When Fedora moves to a newer gitolite (`rpm -q gitolite3` in the
+  container), update `GITOLITE_VERSION` and `UKM_SHA256` in the
+  [Containerfile](../Containerfile).
 
 Why triggers for key names: `ukm` and `sskm` commit with `gitolite push`,
 which bypasses access rules, so the `VREF/NAME` rule in gitolite.conf only
