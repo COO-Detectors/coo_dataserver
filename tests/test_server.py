@@ -149,6 +149,7 @@ class Server:
         self.ssh_port, self.https_port, self.http_port, self.web_port = (
             free_port(), free_port(), free_port(), free_port())
         self.compose = compose_cmd()
+        self.env = None         # set once there is something to stop
         self.users = {}
 
     # -- lifecycle --
@@ -191,7 +192,8 @@ class Server:
         if os.environ.get("COO_TEST_KEEP"):
             print(f"\nkept: {self.tmp} (compose project {self.project})")
             return
-        self.compose_run("down", check=False)
+        if self.env:            # None if the image build failed
+            self.compose_run("down", check=False)
         # Files written by the containers belong to mapped user ids.
         run(["podman", "unshare", "rm", "-rf", str(self.tmp)], check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)
