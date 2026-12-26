@@ -199,7 +199,8 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   server's HEAD says `main`, and with underscores and capitals in its name:
   listed, checked out and served on the web;
 - `pull` leaves local edits uncommitted and intact, also when it can't
-  merge; `drop`/`get` in a subfolder; login failures show ssh's message;
+  merge; `drop`/`get` in a subfolder; dropped files stay dropped on `pull`
+  while new ones arrive; login failures show ssh's message;
 - web side: 401 without a login; `tdata web-password` stores bcrypt;
   listings and downloads work; `.git*` hidden; writes refused; HSTS (Caddy);
   rclone's own port bound to 127.0.0.1 only; new files visible within

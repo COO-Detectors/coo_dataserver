@@ -281,6 +281,11 @@ Design points:
   on the server.
 - **Rights first.** `rights()` parses gitolite's `info` output (C = may
   create, W = may push). `create` and `update` stop before changing anything
+- **Dropped files.** `drop` notes the paths it removed in
+  `.git/tdata-dropped.json`, and `get` takes them off again. If any are
+  noted, `pull` gives `git annex get --auto --batch` the other missing files
+  instead of `.`. Files that are back (e.g. after a plain `git annex get`)
+  are forgotten. A full copy ignores the list.
   if the user lacks the right; the GUI greys out the buttons (checked in a
   background thread, debounced).
 - **ssh.** gitolite commands use the same ssh as git (`GIT_SSH_COMMAND`, if

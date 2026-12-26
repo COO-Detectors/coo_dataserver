@@ -236,6 +236,10 @@ tdata drop big-file.root
 File names for `get` and `drop` count from the folder you're in: `tdata drop .`
 in a subfolder drops only that subfolder's files.
 
+Dropped files stay dropped: `tdata pull` skips them, also when they change on
+the server, until you `tdata get` them again. New files are still downloaded.
+In a full copy, `pull` downloads everything again.
+
 **Send your changes** (needs uploader rights, or your own dataset). Add,
 change or delete files in the folder as usual, then:
 
@@ -499,6 +503,11 @@ git annex get --auto --from origin .
 git annex get --from origin FILE...
 git annex drop FILE...               # refused unless the server has a copy
 ```
+
+`tdata drop` also notes the files in `.git/tdata-dropped.json`, and `tdata
+pull` leaves those out. By hand, `git annex get --auto` would download them
+again, so name the files or folders you want instead. A file you dropped with
+plain `git annex drop` isn't noted; run `tdata drop` on it too.
 
 **`tdata update -m "message"`**
 
