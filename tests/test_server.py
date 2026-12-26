@@ -774,6 +774,84 @@ class ServerTest(unittest.TestCase):
             self.assertTrue((theirs / name).exists(), name)
         self.assertEqual((theirs / "carol.txt").read_text(), "theirs 2\n")
 
+    def test_10f_same_file_changed_by_two_users(self):
+        """The second one is told, and nobody else is held up."""
+        alice, carol = S.users["alice"], S.users["carol"]
+        a, c = alice.path("run7"), carol.path("run7")
+        self.addCleanup(alice.tdata, "-C", "run7", "pull")
+
+        def waiting():
+            return S.server_git("run7", "for-each-ref", "--no-merged=main",
+                                "refs/heads/synced/main").strip()
+
+        (c / "both.txt").write_text("start\n")
+        (c / "both.bin").write_bytes(os.urandom(100_000))
+        carol.tdata("-C", "run7", "update")
+        alice.tdata("-C", "run7", "pull")
+        # a small file
+        (c / "both.txt").write_text("carol\n")
+        carol.tdata("-C", "run7", "update")
+        (a / "both.txt").write_text("alice\n")
+        for command in ("update", "pull"):
+            p = alice.tdata("-C", "run7", command, check=False)
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn("changed both here and on the server:\n  both.txt",
+                          p.stdout)
+            self.assertEqual((a / "both.txt").read_text(), "alice\n")
+            self.assertEqual(alice.git("status", "--short", cwd=a).stdout, "")
+        self.assertEqual(waiting(), "")
+        carol.tdata("-C", "run7", "pull")
+        # do what the message says
+        alice.git("checkout", "origin/main", "--", "both.txt", cwd=a)
+        alice.tdata("-C", "run7", "update")
+        self.assertEqual((a / "both.txt").read_text(), "carol\n")
+        (a / "both.txt").write_text("carol and alice\n")
+        alice.tdata("-C", "run7", "update")
+        carol.tdata("-C", "run7", "pull")
+        self.assertEqual((c / "both.txt").read_text(), "carol and alice\n")
+
+        # a big file: git-annex keeps both, and tdata says so
+        new = {}
+        for user, d in ((carol, c), (alice, a)):
+            new[user] = os.urandom(100_000)
+            (d / "both.bin").unlink()
+            (d / "both.bin").write_bytes(new[user])
+            out = user.tdata("-C", "run7", "update").stdout
+        self.assertIn("every version was kept", out)
+        self.assertIn("  both.variant-", out)
+        for user, d in ((carol, c), (alice, a)):
+            user.tdata("-C", "run7", "pull")
+            self.assertEqual({x.read_bytes() for x in d.glob("both.variant-*")},
+                             set(new.values()))
+
+        # somebody using git-annex directly leaves a clash on the server:
+        # everybody else can go on
+        alice.tdata("checkout", "run7", "run7-direct")
+        direct = alice.path("run7-direct")
+        (c / "both.txt").write_text("carol 2\n")
+        carol.tdata("-C", "run7", "update")
+        (direct / "both.txt").write_text("direct\n")
+        alice.git("commit", "-qam", "direct", cwd=direct)
+        p = alice.git("annex", "sync", "--no-content", cwd=direct, check=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertNotEqual(waiting(), "")
+        out = alice.tdata("-C", "run7", "pull").stdout
+        self.assertIn("are waiting on the server", out)
+        self.assertEqual((a / "both.txt").read_text(), "carol 2\n")
+        (a / "meanwhile.bin").write_bytes(new[alice][:90_000])
+        alice.tdata("-C", "run7", "update")
+        carol.tdata("-C", "run7", "pull")
+        self.assertEqual((c / "meanwhile.bin").read_bytes(),
+                         new[alice][:90_000])
+        # they merge it by hand, as always with git-annex
+        (direct / "both.txt").write_text("carol 2 and direct\n")
+        alice.git("commit", "-qam", "merged", cwd=direct)
+        alice.git("annex", "sync", "--no-content", cwd=direct)
+        self.assertEqual(waiting(), "")
+        out = carol.tdata("-C", "run7", "pull").stdout
+        self.assertNotIn("waiting", out)
+        self.assertEqual((c / "both.txt").read_text(), "carol 2 and direct\n")
+
     def test_11_roles_del_revokes_upload(self):
         carol = S.users["carol"]
         S.admin.ssh("roles", "del", "carol", "uploaders")

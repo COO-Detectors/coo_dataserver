@@ -216,8 +216,9 @@ tdata pull
 ```
 
 `pull` never commits or sends your own changes. If you changed a file that
-also changed on the server, it stops and leaves your version as it is: send
-it with `tdata update`, or move it out of the folder, then pull again.
+also changed on the server, it stops and leaves your version as it is. Copy
+your version to somewhere outside the dataset, undo the change here with
+`git checkout -- FILE`, and pull again.
 
 **See what's going on**: local changes, changes not sent yet, files not downloaded, and whether
 you can send updates:
@@ -406,6 +407,9 @@ instead.
 | `Permission denied (publickey)` | The server doesn't know your key, or ssh is using a different one. Check that the admin has added you, and that your key is loaded (`ssh-add -l`). Test with `ssh -p 2222 git@coo-nas.caltech.edu info`. |
 | `Host key verification failed` | This computer hasn't connected to the server before, and the window can't ask about it. Run `tdata list` once in a terminal and answer `yes`. If it worked before, ask the admin. |
 | `You have local changes` (from `pull`) | Files you changed also changed on the server. See `tdata pull` in section 6. |
+| `these files changed both here and on the server` | Somebody else changed the same small file. Nothing was sent and your version is still here; the message lists the commands that combine the two. |
+| `a big file changed on both sides` | Nothing is lost: each version was kept, as `NAME.variant-XXXX`. Keep the one you want under the old name (`git mv`), delete the other, and run `tdata update`. |
+| `changes somebody sent with git-annex are waiting` | Somebody who uses git-annex directly changed the same small file as another user. You can carry on; their changes appear once they have merged them (section 11). |
 | `no server configured` | Run `tdata config server ssh://git@coo-nas.caltech.edu:2222`. |
 | `tell git who you are first` | Run the two `git config --global` commands in section 5. |
 | `git-annex is not installed` | Install it (section 2), then open a new terminal. |
@@ -497,6 +501,14 @@ git annex sync --no-commit --no-push --no-content origin
 git annex get --auto --from origin .
 ```
 
+`tdata` first looks for small files that changed on both sides, with a trial
+merge that touches nothing, and stops if there are any:
+
+```bash
+git fetch origin
+git merge-tree --write-tree --name-only HEAD origin/main
+```
+
 On Windows, use `tdata pull` for this. If the `sync` stops there because your
 edits are in the way, git-annex doesn't try those changes again later, and
 your copy stays out of date without saying so. `tdata` prevents that.
@@ -519,9 +531,17 @@ plain `git annex drop` isn't noted; run `tdata drop` on it too.
 git annex add .                      # big files into git-annex (by .gitattributes)
 git add -A .                         # small files and deletions
 git commit -m "message"
-git annex copy --to origin .         # content first...
-git annex sync --no-content origin   # ...then the history
+git annex sync --no-push --no-content origin    # the server's changes, as in pull
+git annex copy --to origin .                    # content first...
+git annex sync --no-pull --no-content origin    # ...then the history
 ```
+
+A plain `git annex sync` does all of this in one go and works too. But if the
+same small file changed on both sides, it stops at the conflict **and** puts
+your version on the server as `synced/main`. Others who use `git annex sync`
+then get the same conflict, until somebody resolves it: edit the file, `git
+commit -a`, and `git annex sync` again. People using `tdata` aren't held up;
+`tdata` leaves such changes out until they're merged.
 
 **`tdata create NAME FOLDER -m "message"`**
 
