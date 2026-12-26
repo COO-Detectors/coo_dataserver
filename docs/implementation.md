@@ -175,6 +175,10 @@ step with each bare repo:
   `synced/<branch>` is used if newer), then `git annex get --from origin`.
   The web copy is `annex.private` (it never appears in the dataset's
   location log) and `annex.thin`.
+- **Retries:** if content that the server has couldn't be fetched (e.g. the
+  disk was full), the log says so and the refresh counts as failed, so the
+  next `all` tries again. With `RESYNC_INTERVAL=0` that is the next restart
+  or admin change.
 - **Cheap periodic checks:** `all` compares a fingerprint of each repo
   (refs, `httpshare.*` config, git-annex branch and journal) with the one
   saved at the last refresh, and only refreshes repos that changed. This
@@ -232,9 +236,11 @@ git-annex on that name with `'NAME' is served over HTTPS only ... WEB_URL/NAME/`
 which also stops anyone creating a dataset with that name. (If a dataset of
 that name already exists, e.g. one not shared on the web, the trigger lets
 it through.) The `web-only`
-command lists them for `tdata list`. A top-level folder that only groups
-datasets (`group/` holding `group/run1`) isn't listed, but cloning `group`
-still gets the message.
+command lists them for `tdata list`: every top-level folder except web copies
+and folders that hold nothing but web copies (`group/` holding `group/run1`).
+Plain folders that contain a git repository, or are one, are listed too.
+Cloning `group` still gets the message; cloning a plain folder that is itself
+a git repository gets gitolite's usual refusal instead.
 
 ## The client (tdata)
 
@@ -275,17 +281,17 @@ Design points:
   earlier try already pushed it.
 - **What to download.** `checkout` sets `git annex wanted . anything` (or
   `present` with `--no-data`); `pull` then runs `git annex get --auto`.
+- **Dropped files.** `drop` notes the paths it removed in
+  `.git/tdata-dropped.json`, and `get` takes them off again. If any are
+  noted, `pull` gives `git annex get --auto --batch` the other missing files
+  instead of `.`. Files that are back (e.g. after a plain `git annex get`)
+  are forgotten. A full copy ignores the list.
 - **Only `update` and `create` commit.** `pull` syncs with `--no-commit`
   (git-annex would otherwise commit local edits), and stops if git can't
   merge without overwriting them. `status` also counts commits that aren't
   on the server.
 - **Rights first.** `rights()` parses gitolite's `info` output (C = may
   create, W = may push). `create` and `update` stop before changing anything
-- **Dropped files.** `drop` notes the paths it removed in
-  `.git/tdata-dropped.json`, and `get` takes them off again. If any are
-  noted, `pull` gives `git annex get --auto --batch` the other missing files
-  instead of `.`. Files that are back (e.g. after a plain `git annex get`)
-  are forgotten. A full copy ignores the list.
   if the user lacks the right; the GUI greys out the buttons (checked in a
   background thread, debounced).
 - **ssh.** gitolite commands use the same ssh as git (`GIT_SSH_COMMAND`, if

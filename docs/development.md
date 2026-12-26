@@ -215,7 +215,8 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   repository inside, unless it's ignored;
 - a creator's mistyped checkout doesn't create a dataset;
 - HTTP-only folders: clone/checkout/push get the HTTPS-only message;
-  `tdata list` shows "web only";
+  `tdata list` shows "web only", also with a git repository inside;
+- content the web copy couldn't fetch is fetched by the next re-sync;
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for
   owners; Create asks first, and Cancel changes nothing.
 - `tdata checkout` prints the download size from git-annex's keys before
