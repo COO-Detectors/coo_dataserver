@@ -3,12 +3,14 @@
 Shared by the command line (tdata.cli) and the window (tdata.gui).
 """
 
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,6 +32,9 @@ FULL_COPY_KEY = "tdata.fullcopy"
 # git config (in the dataset) set while 'create' is running. Still there
 # afterwards: it was interrupted, and running it again continues.
 CREATING_KEY = "tdata.creating"
+# File in the dataset's .git folder listing what 'drop' removed here, so
+# that 'pull' doesn't download it again.
+DROPPED_FILE = "tdata-dropped.json"
 
 # The rules 'create' puts in .gitattributes. -text: store every file byte
 # for byte. Without it, Git for Windows (core.autocrlf=true) turns LF into
@@ -125,11 +130,15 @@ class Runner:
         except FileNotFoundError:
             raise TdataError(f"'{args[0]}' is not installed or not on PATH")
         if input is not None:
-            try:
-                with proc.stdin:
-                    proc.stdin.write(input)
-            except OSError:
-                pass      # it stopped before reading; its message says why
+            # In the background: a command that prints a lot while it reads
+            # would otherwise wait for us while we wait for it.
+            def feed():
+                try:
+                    with proc.stdin:
+                        proc.stdin.write(input)
+                except OSError:
+                    pass  # it stopped before reading; its message says why
+            threading.Thread(target=feed, daemon=True).start()
         lines = []
         with proc.stdout:
             for line in proc.stdout:
@@ -711,10 +720,67 @@ class Tdata:
                 "messages say they would be overwritten, the same files also "
                 "changed on the server: send yours with 'tdata update', or "
                 "move them out of the folder, then pull again") from e
-        self.r.annex("get", "--auto", "--from", "origin", ".", cwd=d)
-        if self.r.config(FULL_COPY_KEY, cwd=d) == "true":
+        full_copy = self.r.config(FULL_COPY_KEY, cwd=d) == "true"
+        # A full copy is there to hold everything.
+        missing, dropped = (None, None) if full_copy else self._dropped(d)
+        if not dropped:
+            self.r.annex("get", "--auto", "--from", "origin", ".", cwd=d)
+        else:
+            wanted = [x for x in missing if x not in dropped]
+            if wanted:
+                self.r.annex("get", "--auto", "--from", "origin", "--batch",
+                             "-z", cwd=d, input="".join(x + "\0" for x in wanted))
+            n = len(dropped)
+            self.r.out(f"not downloaded: {n} file{'' if n == 1 else 's'} you "
+                       "dropped here ('tdata get FILE' brings them back)")
+        if full_copy:
             self._report(d)
         self.r.out("done: up to date with the server")
+
+    # ---- dropped files ----
+
+    def _find(self, d, match, paths=(".",), cwd=None, check=True):
+        """Annexed files under paths that match, as paths from the top of
+        the dataset. Paths count from cwd (default: the top)."""
+        cwd = cwd or d
+        out = self.r.annex("find", *match, "--print0", *paths, cwd=cwd,
+                           capture=True, quiet=True, check=check)
+        found = []
+        # Each name ends in a NUL; a message git-annex printed before one
+        # ends in a newline.
+        for x in out.split("\0")[:-1]:
+            x = os.path.join(cwd, x.rsplit("\n", 1)[-1])
+            found.append(Path(os.path.relpath(x, d)).as_posix())
+        return found
+
+    def _dropped_file(self, d):
+        return Path(self.r.git("rev-parse", "--absolute-git-dir", cwd=d,
+                               capture=True, quiet=True).strip()) / DROPPED_FILE
+
+    def _read_dropped(self, d):
+        try:
+            return set(json.loads(
+                self._dropped_file(d).read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return set()
+
+    def _write_dropped(self, d, names):
+        f = self._dropped_file(d)
+        tmp = f.with_name(f.name + ".new")
+        tmp.write_text(json.dumps(sorted(names), indent=0), encoding="utf-8")
+        tmp.replace(f)
+
+    def _dropped(self, d):
+        """(files not here, those of them that were dropped on purpose).
+        Forgets files that are back, e.g. after a plain 'git annex get'."""
+        noted = self._read_dropped(d)
+        if not noted:
+            return [], set()
+        missing = self._find(d, ["--not", "--in=here"])
+        dropped = noted.intersection(missing)
+        if dropped != noted:
+            self._write_dropped(d, dropped)
+        return missing, dropped
 
     def _changes(self, d):
         """Local changes that aren't committed, as 'git status' lines."""
@@ -762,14 +828,31 @@ class Tdata:
     # top of the dataset, so paths mean what they mean in any other command.
 
     def get(self, paths, folder=None):
-        self.dataset_dir(folder)
-        self.r.annex("get", "--from", "origin", *paths,
-                     cwd=Path(folder or ".").resolve())
+        d = self.dataset_dir(folder)
+        cwd = Path(folder or ".").resolve()
+        # First, so that 'pull' finishes the job if this is interrupted.
+        dropped = self._read_dropped(d)
+        if dropped:
+            back = self._find(d, ["--include=*"], paths, cwd, check=False)
+            if dropped.intersection(back):
+                self._write_dropped(d, dropped.difference(back))
+        self.r.annex("get", "--from", "origin", *paths, cwd=cwd)
 
     def drop(self, paths, folder=None):
-        self.dataset_dir(folder)
-        # git-annex refuses unless the server holds a copy.
-        self.r.annex("drop", *paths, cwd=Path(folder or ".").resolve())
+        d = self.dataset_dir(folder)
+        cwd = Path(folder or ".").resolve()
+        try:
+            # git-annex refuses unless the server holds a copy.
+            self.r.annex("drop", *paths, cwd=cwd)
+        finally:
+            # Also if only some could be dropped.
+            gone = self._find(d, ["--not", "--in=here"], paths, cwd,
+                              check=False)
+            if gone:
+                self._write_dropped(d, self._read_dropped(d).union(gone))
+        if self.r.config(FULL_COPY_KEY, cwd=d) == "true":
+            self.r.out("this is a full copy: the next 'tdata pull' downloads "
+                       "everything again")
 
     def status(self, folder=None):
         d = self.dataset_dir(folder)
@@ -806,5 +889,9 @@ class Tdata:
                        "'update')")
         if not changes and not unsent:
             self.r.out("no local changes")
+        n_dropped = len(self._dropped(d)[1]) if n_missing else 0
         self.r.out(f"files not downloaded here: {n_missing}"
                    + (" (use 'get' or 'pull')" if n_missing else ""))
+        if n_dropped:
+            self.r.out(f"  {n_dropped} of them dropped here: only 'get' "
+                       "brings those back")

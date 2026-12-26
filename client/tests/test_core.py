@@ -631,6 +631,59 @@ class TestPull(WithTools):
         self.assertIn("full copy, counted as a backup", r.output())
 
 
+    def test_dropped_files_stay_dropped(self):
+        """drop, pull and get against a stand-in that knows what is here."""
+        files = {"big.bin", "sub/x y.bin", "sub/z.bin", "new.bin"}
+        here = files - {"new.bin"}
+        top = self.tmp.resolve()
+        (top / "sub").mkdir()
+
+        class Annex(FakeRunner):
+            def run(self, args, cwd=None, input=None, **kw):
+                super().run(args, cwd=cwd, input=input, **kw)
+                if args[:2] != ["git", "annex"]:
+                    return super().run(args, cwd=cwd, input=input, **kw)
+                rel = Path(cwd).relative_to(top).as_posix()
+                pre = "" if rel == "." else rel + "/"
+                paths = [a for a in args[3:] if a in (".", "x y.bin")]
+                hit = {f for f in files if f.startswith(pre)
+                       and (paths != ["x y.bin"] or f == pre + "x y.bin")}
+                if args[2] == "find":
+                    if "--not" in args:
+                        hit -= here
+                    return "(a message)\n" + "".join(
+                        f[len(pre):] + "\0" for f in sorted(hit))
+                if args[2] == "drop":
+                    here.difference_update(hit)
+                if args[2] == "get":
+                    here.update(input.split("\0")[:-1] if input else hit)
+                return "" if kw.get("capture") else 0
+
+        r = Annex(toplevel=top, config={"annex.uuid": "u-1"})
+        td = Tdata(r)
+        td.drop(["."], top / "sub")
+        self.assertEqual(here, {"big.bin"})
+        td.pull(top)
+        self.assertEqual(here, {"big.bin", "new.bin"})
+        self.assertIn("not downloaded: 2 files", r.output())
+        td.status(top)
+        self.assertIn("2 of them dropped here", r.output())
+        td.get(["x y.bin"], top / "sub")       # wanted again from now on
+        here.discard("sub/x y.bin")
+        td.pull(top)
+        self.assertEqual(here, files - {"sub/z.bin"})
+        here.add("sub/z.bin")                  # a plain 'git annex get'
+        td.pull(top)
+        here.discard("sub/z.bin")
+        td.pull(top)
+        self.assertEqual(here, files)
+        # a full copy keeps everything
+        r.cfg["tdata.fullcopy"] = "true"
+        td.drop(["."], top / "sub")
+        self.assertIn("this is a full copy", r.output())
+        td.pull(top)
+        self.assertEqual(here, files)
+
     def test_does_not_commit_local_changes(self):
         td, r = make(toplevel=self.tmp, config={"annex.uuid": "u-1"})
         td.pull(self.tmp)
@@ -737,6 +790,15 @@ class TestUpdate(WithTools):
 
 class TestRunner(unittest.TestCase):
     """The real runner, with Python itself as the command (any OS)."""
+
+    def test_large_input_and_output(self):
+        # prints a lot before it has read its input
+        code = ("import sys; print('x' * 300_000); "
+                "print(len(sys.stdin.read()))")
+        out = Runner(out=lambda line: None).run(
+            [sys.executable, "-c", code], capture=True, quiet=True,
+            input="y" * 300_000)
+        self.assertTrue(out.endswith("\n300000"))
 
     def py(self, code):
         return [sys.executable, "-c", code]

@@ -696,6 +696,26 @@ class ServerTest(unittest.TestCase):
         alice.tdata("get", "x.bin", cwd=sub)
         self.assertEqual((sub / "x.bin").read_bytes(), data)
 
+        # dropped files stay dropped when pulling, also if they change
+        alice.tdata("drop", "x.bin", cwd=sub)
+        other = alice.path("run7-other")
+        alice.tdata("checkout", "run7", "run7-other")
+        new, fresh = os.urandom(100_000), os.urandom(100_000)
+        (other / "sub" / "x.bin").unlink()
+        (other / "sub" / "x.bin").write_bytes(new)
+        (other / "sub" / "new file.bin").write_bytes(fresh)
+        alice.tdata("-C", "run7-other", "update", "-m", "more")
+        out = alice.tdata("-C", "run7", "pull").stdout
+        self.assertIn("not downloaded: 1 file you dropped", out)
+        self.assertFalse((sub / "x.bin").exists())
+        self.assertEqual((sub / "new file.bin").read_bytes(), fresh)
+        self.assertIn("1 of them dropped here",
+                      alice.tdata("-C", "run7", "status").stdout)
+        alice.tdata("get", "x.bin", cwd=sub)
+        self.assertEqual((sub / "x.bin").read_bytes(), new)
+        self.assertNotIn("not downloaded",
+                         alice.tdata("-C", "run7", "pull").stdout)
+
     def test_10d_connection_errors_are_shown(self):
         p = S.user("mallory").tdata("list", check=False)   # key not added
         self.assertEqual(p.returncode, 1)
