@@ -721,6 +721,59 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("Permission denied", p.stdout)
 
+    def test_10e_pull_on_an_adjusted_branch(self):
+        """The same clash as on Windows, where git-annex keeps the files on
+        a branch of its own: once it's solved, pull brings everything in."""
+        alice, carol = S.users["alice"], S.users["carol"]
+        # the later checks work on alice's first copy
+        self.addCleanup(alice.tdata, "-C", "run7", "pull")
+        alice.tdata("checkout", "run7", "run7-adj")
+        carol.tdata("-C", "run7", "pull")
+        d, theirs = alice.path("run7-adj"), carol.path("run7")
+        alice.git("annex", "adjust", "--unlock", cwd=d)
+
+        def branch():
+            return alice.git("symbolic-ref", "--short", "HEAD",
+                             cwd=d).stdout.strip()
+
+        def clash(n):
+            """carol sends a change to carol.txt and a new file, while
+            alice has edited carol.txt."""
+            (theirs / "carol.txt").write_text(f"theirs {n}\n")
+            (theirs / f"new{n}.txt").write_text("new\n")
+            carol.tdata("-C", "run7", "update", "-m", f"clash {n}")
+            (d / "carol.txt").write_text(f"mine {n}\n")
+            p = alice.tdata("-C", "run7-adj", "pull", check=False)
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn("You have local changes", p.stdout)
+            self.assertEqual((d / "carol.txt").read_text(), f"mine {n}\n")
+
+        self.assertEqual(branch(), "adjusted/main(unlocked)")
+        # pull again after giving up the edit
+        clash(1)
+        alice.git("checkout", "carol.txt", cwd=d)
+        alice.tdata("-C", "run7-adj", "pull")
+        self.assertEqual((d / "carol.txt").read_text(), "theirs 1\n")
+        self.assertTrue((d / "new1.txt").exists())
+        # send something else instead of pulling; a commit made by hand
+        # before the clash must survive too
+        (d / "hand.txt").write_text("by hand\n")
+        alice.git("add", "hand.txt", cwd=d)
+        alice.git("commit", "-qm", "by hand", cwd=d)
+        clash(2)
+        alice.git("checkout", "carol.txt", cwd=d)
+        (d / "other.txt").write_text("other\n")
+        alice.tdata("-C", "run7-adj", "update", "-m", "other")
+        self.assertEqual((d / "carol.txt").read_text(), "theirs 2\n")
+        self.assertTrue((d / "new2.txt").exists())
+        self.assertEqual(branch(), "adjusted/main(unlocked)")
+        self.assertIn("no local changes",
+                      alice.tdata("-C", "run7-adj", "status").stdout)
+        carol.tdata("-C", "run7", "pull")
+        for name in ("hand.txt", "other.txt", "new1.txt", "new2.txt"):
+            self.assertTrue((theirs / name).exists(), name)
+        self.assertEqual((theirs / "carol.txt").read_text(), "theirs 2\n")
+
     def test_11_roles_del_revokes_upload(self):
         carol = S.users["carol"]
         S.admin.ssh("roles", "del", "carol", "uploaders")

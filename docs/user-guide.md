@@ -497,6 +497,10 @@ git annex sync --no-commit --no-push --no-content origin
 git annex get --auto --from origin .
 ```
 
+On Windows, use `tdata pull` for this. If the `sync` stops there because your
+edits are in the way, git-annex doesn't try those changes again later, and
+your copy stays out of date without saying so. `tdata` prevents that.
+
 **`tdata get FILE...`** and **`tdata drop FILE...`**
 
 ```bash

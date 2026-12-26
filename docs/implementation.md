@@ -296,10 +296,16 @@ Design points:
   background thread, debounced).
 - **ssh.** gitolite commands use the same ssh as git (`GIT_SSH_COMMAND`, if
   set); `tdata` sets `GIT_ANNEX_USE_GIT_SSH=1` so git-annex does too. The
-  GUI runs ssh in batch mode, so keys with a passphrase must be in an agent.
+  GUI adds `-o BatchMode=yes` to it (if it's OpenSSH), so keys with a
+  passphrase must be in an agent.
 - **Windows.** No symlinks, so git-annex uses an "adjusted unlocked"
   branch. `create` runs `git annex adjust --unlock` when the filesystem is
-  crippled; `clone`/`init` do it automatically for checkouts.
+  crippled; `clone`/`init` do it automatically for checkouts. On such a
+  branch git-annex merges into `main` first and into the files second. If
+  the second step fails (local edits in the way), it still records the merge
+  as done and never brings those changes in. So when a sync fails and the
+  files are as they were, `_sync` puts `main`, `refs/basis/adjusted/...` and
+  the adjusted branch back to where they were, and the next one merges again.
 - **Download size.** Before a full `checkout` downloads anything, it adds
   up the sizes in git-annex's keys of the files not present (`git annex
   find --not --in=here --format='${bytesize}\n'`), prints the total, and

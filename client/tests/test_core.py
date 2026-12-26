@@ -226,6 +226,26 @@ class TestSsh(unittest.TestCase):
             r = Runner(batch=True)
         self.assertEqual(r.env["GIT_SSH_COMMAND"], "myssh")
 
+    def test_window_never_waits_for_a_passphrase(self):
+        on = " -o BatchMode=yes"
+        win = "C:/Windows/System32/OpenSSH/ssh.exe"
+        for given, want in (
+                (win, win + on),
+                ("C:\\Windows\\OpenSSH\\SSH.EXE",
+                 "C:\\Windows\\OpenSSH\\SSH.EXE" + on),
+                ('"C:/Program Files/Git/usr/bin/ssh.exe" -i k',
+                 '"C:/Program Files/Git/usr/bin/ssh.exe" -i k' + on),
+                ("ssh -i k", "ssh -i k" + on),
+                ("ssh -o batchmode=no", "ssh -o batchmode=no"),
+                ("plink.exe -batch", "plink.exe -batch"),
+                ("", "ssh" + on)):
+            with self.subTest(given=given), mock.patch.dict(
+                    os.environ, {"GIT_SSH_COMMAND": given}, clear=True):
+                self.assertEqual(Runner(batch=True).env["GIT_SSH_COMMAND"],
+                                 want)
+                # a terminal can ask
+                self.assertEqual(Runner().env["GIT_SSH_COMMAND"], given)
+
 
 class TestWebPassword(unittest.TestCase):
     def test_too_short(self):
@@ -688,6 +708,51 @@ class TestPull(WithTools):
         td, r = make(toplevel=self.tmp, config={"annex.uuid": "u-1"})
         td.pull(self.tmp)
         self.assertIn("--no-commit", r.calls[r.ran("git", "annex", "sync")][0])
+
+    def test_half_merge_is_undone(self):
+        """Windows: git-annex merged into main but not into the files, and
+        recorded the merge as done all the same."""
+        adjusted = "adjusted/main(unlocked)"
+        main, basis, head = ("refs/heads/main", f"refs/basis/{adjusted}",
+                             f"refs/heads/{adjusted}")
+        old = {main: "a" * 40, basis: "a" * 40, head: "b" * 40}
+        new = {main: "c" * 40, basis: "c" * 40, head: "d" * 40}
+
+        class Annex(FakeRunner):
+            tree = "tree 1"
+
+            def run(self, args, input=None, **kw):
+                super().run(args, input=input, **kw)
+                if args[:3] == ["git", "annex", "sync"]:
+                    self.now, self.tree = dict(new), self.tree_after
+                    raise TdataError("command failed (1)")
+                if args[:2] == ["git", "rev-parse"] and "-q" in args:
+                    return (self.tree if args[-1] == "HEAD^{tree}"
+                            else self.now.get(args[-1], ""))
+                if args[:2] == ["git", "update-ref"]:
+                    words = input.split("\0")
+                    assert words.pop() == ""
+                    while words:
+                        ref, to, before = words[:3]
+                        del words[:3]
+                        ref = ref.removeprefix("update ")
+                        assert self.now[ref] == before
+                        self.now[ref] = to
+                return super().run(args, input=input, **kw)
+
+        for command in ("pull", "update"):
+            for tree, after in (("tree 1", old), ("tree 2", new)):
+                with self.subTest(command=command, tree=tree):
+                    r = Annex(toplevel=self.tmp, branch=adjusted,
+                              changes=" M a.txt\n",
+                              config={"annex.uuid": "u-1",
+                                      "remote.origin.url": "ssh://git@"
+                                      "data.example.org:2222/run42"})
+                    r.now, r.tree_after = dict(old), tree
+                    with self.assertRaises(TdataError):
+                        getattr(Tdata(r), command)(self.tmp)
+                    # files that did move on match the new records
+                    self.assertEqual(r.now, after)
 
     def test_blocked_by_local_changes(self):
         class Blocked(FakeRunner):
