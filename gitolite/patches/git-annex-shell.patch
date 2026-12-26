@@ -1,0 +1,19 @@
+diff --git a/commands/git-annex-shell b/commands/git-annex-shell
+index 572aba6..0034951 100755
+--- a/commands/git-annex-shell
++++ b/commands/git-annex-shell
+@@ -1,4 +1,5 @@
+ #!/usr/bin/perl
++# coo-dataserver: gitolite's git-annex-shell, patched to add .git to the repo path
+ 
+ use lib $ENV{GL_LIBDIR};
+ use Gitolite::Easy;
+@@ -34,7 +35,7 @@ die "I dont like absolute paths in $cmd\n" if $repo =~ /^\//;
+ die "I dont like '..' paths in $cmd\n"     if $repo =~ /\.\./;
+ 
+ # Modify $cmd, fixing up the path to the repo to include GL_REPO_BASE.
+-my $newcmd = "$start$rc{GL_REPO_BASE}/$repo$end";
++my $newcmd = "$start$rc{GL_REPO_BASE}/$repo.git$end";
+ 
+ # Rather than keeping track of which git-annex-shell commands
+ # require write access and which are readonly, we tell it

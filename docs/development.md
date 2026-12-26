@@ -21,7 +21,7 @@ tests, CI and releases, and what's been tested. How it works inside is in
 | `compose.yaml` | the services: gitolite, rclone (webdav), optional Caddy |
 | `compose.build.yaml` | override: build the server image from this checkout instead of pulling it |
 | `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout` and its helper scripts, `Caddyfile` |
-| `gitolite/` | `gitolite.rc`, initial `gitolite.conf` and `roles.conf`; `local/` = gitolite `LOCAL_CODE` (commands, hooks, triggers) |
+| `gitolite/` | `gitolite.rc`, initial `gitolite.conf` and `roles.conf`; `local/` = gitolite `LOCAL_CODE` (commands, hooks, triggers); `patches/` = our changes to gitolite's own commands |
 | `client/` | the `coo-tdata` Python package: `src/tdata/{core,cli,gui}.py`, unit tests in `client/tests/` |
 | `tests/test_server.py` | integration test: real image, real compose file, two layers of users |
 | `tests/test_annex_checkout.py` | the web-copy worker on its own: what it may change or delete |

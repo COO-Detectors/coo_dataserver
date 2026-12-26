@@ -7,7 +7,7 @@ FROM registry.fedoraproject.org/fedora-minimal:${FEDORA_VERSION}
 RUN pm=$(command -v dnf5 || command -v dnf || command -v microdnf) \
  && "$pm" -y install --setopt=install_weak_deps=0 \
         git-core git-annex gitolite3 openssh-server rsync tini \
-        util-linux shadow-utils findutils hostname httpd-tools \
+        util-linux shadow-utils findutils hostname httpd-tools curl \
  && "$pm" clean all \
  && rm -f /etc/ssh/ssh_host_*
 
@@ -18,36 +18,25 @@ RUN groupadd -g 1000 git \
  && useradd -u 1000 -g git -d /data/git -M -s /bin/sh git \
  && usermod -p '*' git
 
-COPY gitolite/ /usr/local/share/coo-dataserver/
-# ukm (admin key management over ssh) is upstream gitolite code from
-# contrib/, which Fedora does not package. Pinned to the release Fedora
-# ships (check with: rpm -q gitolite3).
+# ukm (admin key management over ssh) is gitolite code from contrib/, which
+# Fedora does not package. Pinned to the release Fedora ships (check with:
+# rpm -q gitolite3); a new version needs a new checksum.
 ARG GITOLITE_VERSION=v3.6.15
-ADD https://raw.githubusercontent.com/sitaramc/gitolite/${GITOLITE_VERSION}/contrib/commands/ukm \
-    /usr/local/share/coo-dataserver/local/commands/ukm
-# htpasswd: gitolite's own command (users set their web password over ssh),
-# copied from the same release with one change: bcrypt (-B) instead of MD5
-# (-m). Our copy in LOCAL_CODE takes precedence over Fedora's built-in. The
-# build fails if upstream's line ever changes, so the patch can't silently
-# not apply.
-ADD https://raw.githubusercontent.com/sitaramc/gitolite/${GITOLITE_VERSION}/src/commands/htpasswd \
-    /usr/local/share/coo-dataserver/local/commands/htpasswd
-RUN f=/usr/local/share/coo-dataserver/local/commands/htpasswd \
- && grep -Eq "[\"']-mb[\"']" "$f" \
- && sed -Ei "s/([\"'])-mb([\"'])/\1-Bb\2/" "$f" \
- && grep -Eq "[\"']-Bb[\"']" "$f" \
- && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/htpasswd, -mb changed to -Bb (bcrypt)' "$f"
-# git-annex-shell: gitolite's own wrapper, with one change: it names the repo
-# folder in full (run1.git). Upstream passes 'run1', and once a dataset
-# 'run1/calib' exists there is a plain folder of that name, which git-annex
-# then opens instead of run1.git. Same check as above that the patch applied.
-ADD https://raw.githubusercontent.com/sitaramc/gitolite/${GITOLITE_VERSION}/src/commands/git-annex-shell \
-    /usr/local/share/coo-dataserver/local/commands/git-annex-shell
-RUN f=/usr/local/share/coo-dataserver/local/commands/git-annex-shell \
- && grep -Fq '/$repo$end";' "$f" \
- && sed -i 's|/$repo$end";|/$repo.git$end";|' "$f" \
- && grep -Fq '/$repo.git$end";' "$f" \
- && sed -i '2i # coo-dataserver: copy of gitolite '"$GITOLITE_VERSION"' src/commands/git-annex-shell, with .git added to the repo path' "$f"
+ARG UKM_SHA256=7957e8e237fc5e69d78b3b4762a94031b456163830b9de0b359ba867f23bb751
+RUN d=/usr/local/share/coo-dataserver/local/commands \
+ && mkdir -p "$d" \
+ && curl -fsSL --retry 6 --retry-all-errors --max-time 30 -o "$d/ukm" \
+        "https://raw.githubusercontent.com/sitaramc/gitolite/$GITOLITE_VERSION/contrib/commands/ukm" \
+ && echo "$UKM_SHA256  $d/ukm" | sha256sum -c -
+
+COPY gitolite/ /usr/local/share/coo-dataserver/
+# Our versions of two of gitolite's own commands: Fedora's files plus
+# gitolite/patches/. LOCAL_CODE takes precedence over the originals. The
+# build fails if a patch doesn't apply exactly.
+RUN cd /usr/local/share/coo-dataserver/local \
+ && cp /usr/share/gitolite3/commands/htpasswd \
+       /usr/share/gitolite3/commands/git-annex-shell commands/ \
+ && git apply --verbose ../patches/*.patch
 COPY server/annex-checkout server/annex-untrust-new server/annex-unsafe-links \
         /usr/local/bin/
 COPY server/sshd_config /etc/ssh/sshd_config
