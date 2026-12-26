@@ -539,9 +539,22 @@ git annex sync --no-pull --no-content origin    # ...then the history
 A plain `git annex sync` does all of this in one go and works too. But if the
 same small file changed on both sides, it stops at the conflict **and** puts
 your version on the server as `synced/main`. Others who use `git annex sync`
-then get the same conflict, until somebody resolves it: edit the file, `git
-commit -a`, and `git annex sync` again. People using `tdata` aren't held up;
-`tdata` leaves such changes out until they're merged.
+then get the same conflict until you resolve it. Copy your version to
+somewhere outside the dataset, then:
+
+```bash
+git checkout origin/main -- FILE     # take the server's version (git rm FILE if deleted there)
+git commit -m "take the server's version"
+git annex sync --no-content origin
+```
+
+Now make your changes to that version, commit, and sync again. (On Windows,
+editing the file and committing isn't enough.) People using `tdata` aren't
+held up; `tdata` leaves such changes out until they're merged.
+
+Commit before you sync: `git annex sync` commits whatever you haven't, with a
+message that contains your user name, computer name and folder, and that ends
+up on the server.
 
 **`tdata create NAME FOLDER -m "message"`**
 

@@ -861,7 +861,9 @@ class TestClashes(WithTools):
             r, error = self.pull({ours: ({"a b": True, "gone": False}, {})},
                                  command)
             self.assertIn('git checkout origin/main -- "a b"', error)
-            self.assertIn('git rm -q -- "gone"', error)
+            self.assertIn('  gone   (deleted on the server)', error)
+            # nothing after the commands: they get pasted
+            self.assertIn('git rm -q -- "gone"\n', error)
             for step in ("sync", "merge", "copy", "get"):
                 self.assertEqual(r.ran("git", "annex", step), -1, step)
         # git-annex keeps both versions of big files
