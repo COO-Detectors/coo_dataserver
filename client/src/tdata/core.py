@@ -431,12 +431,14 @@ class Tdata:
     def _clash_message(d, main, files):
         return "\n".join(
             ["these files changed both here and on the server:"]
-            + [f"  {name}" for name in sorted(files)]
+            + [f"  {name}" + ("" if there else "   (deleted on the server)")
+               for name, there in sorted(files.items())]
             + ["Your version is still here; nothing was sent. To combine the "
                "two, copy your version of these files to somewhere outside "
                f"the dataset, then run in {d}:"]
+            # Only the command on each line: people paste them.
             + [f'  git checkout {main} -- "{name}"' if there else
-               f'  git rm -q -- "{name}"        (it was deleted there)'
+               f'  git rm -q -- "{name}"'
                for name, there in sorted(files.items())]
             + ["  tdata update",
                "Now you have the server's version. Make your changes to it "

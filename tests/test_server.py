@@ -843,7 +843,10 @@ class ServerTest(unittest.TestCase):
         carol.tdata("-C", "run7", "pull")
         self.assertEqual((c / "meanwhile.bin").read_bytes(),
                          new[alice][:90_000])
-        # they merge it by hand, as always with git-annex
+        # they merge it by hand, as in section 11 of the user guide
+        alice.git("checkout", "origin/main", "--", "both.txt", cwd=direct)
+        alice.git("commit", "-qm", "take the server's version", cwd=direct)
+        alice.git("annex", "sync", "--no-content", cwd=direct)
         (direct / "both.txt").write_text("carol 2 and direct\n")
         alice.git("commit", "-qam", "merged", cwd=direct)
         alice.git("annex", "sync", "--no-content", cwd=direct)
