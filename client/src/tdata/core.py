@@ -48,6 +48,12 @@ ATTR_SIZE = f"* annex.largefiles={LARGEFILES}"
 ATTR_SELF = ".gitattributes annex.largefiles=nothing"
 
 
+# How every 'git annex init' starts. A dataset can ask git-annex to switch on
+# special remotes, and with them programs, on each computer that checks it
+# out; --no-autoenable (git-annex 10.20220624 or newer) says no.
+ANNEX_INIT = ("init", "-q", "--no-autoenable")
+
+
 class TdataError(Exception):
     pass
 
@@ -132,9 +138,13 @@ class Runner:
         # git, git-annex and tdata's own ssh calls should all use the same
         # ssh. git-annex doesn't read git's core.sshCommand, so pass that on
         # in the environment. (Same order as git: GIT_SSH_COMMAND, then
-        # core.sshCommand, then GIT_SSH.)
+        # core.sshCommand, then GIT_SSH.) Not the setting of the repository
+        # we happen to be started in: it may be anybody's, and the dataset
+        # we work on may be another one (see _env_for).
         self.ssh_given = bool(self.env.get("GIT_SSH_COMMAND"))
-        ssh = self.env.get("GIT_SSH_COMMAND") or self._ssh_config()
+        ssh = self.env.get("GIT_SSH_COMMAND") or next(
+            filter(None, (self._ssh_config(scope, "--includes")
+                          for scope in ("--global", "--system"))), "")
         if not ssh and self.env.get("GIT_SSH"):
             ssh = shlex.quote(self.env["GIT_SSH"])
         self._use_ssh(self.env, ssh)
@@ -713,7 +723,7 @@ class Tdata:
             self.r.git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}", cwd=d)
             # The description is stored on the server; without one git-annex
             # uses user@hostname:path, which leaks local account details.
-            self.r.annex("init", "-q", f"{user}'s original copy", cwd=d)
+            self.r.annex(*ANNEX_INIT, f"{user}'s original copy", cwd=d)
             # The creator keeps a full copy: 'pull' downloads everything new.
             self.r.annex("wanted", ".", "anything", cwd=d)
             self._write_attributes(d)
@@ -844,7 +854,7 @@ class Tdata:
         # server's records (annex.private) and never count it as a backup
         # (untrusted), so nobody relies on a laptop copy of the data.
         self.r.git("config", "annex.private", "true", cwd=d)
-        self.r.annex("init", "-q", cwd=d)
+        self.r.annex(*ANNEX_INIT, cwd=d)
         self.r.annex("untrust", "here", cwd=d, capture=True, quiet=True)
         if data:
             data = self._confirm_download(d, confirm)
@@ -878,7 +888,7 @@ class Tdata:
         """A copy that keeps everything and counts as a backup (e.g. on a
         DAQ machine): recorded on the server, semitrusted, in git-annex's
         standard 'backup' group."""
-        self.r.annex("init", "-q", f"{label} (full copy)", cwd=d)
+        self.r.annex(*ANNEX_INIT, f"{label} (full copy)", cwd=d)
         # Set before the server first hears of this copy: the server
         # untrusts new copies that have no trust setting at all.
         self.r.annex("semitrust", "here", cwd=d, capture=True, quiet=True)

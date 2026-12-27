@@ -183,8 +183,13 @@ class Server:
                         HTTP_PORT=str(self.http_port),
                         HTTPS_PORT=str(self.https_port))
         self.compose_run("up", "-d")
-        wait_for(lambda: self.admin.ssh("info", check=False).returncode == 0,
-                 90, "the gitolite container to accept ssh")
+        try:
+            wait_for(lambda: self.admin.ssh("info", check=False).returncode
+                     == 0, 90, "the gitolite container to accept ssh")
+        except AssertionError as e:
+            ssh = self.admin.ssh("info", check=False).stdout
+            raise AssertionError(f"{e}\nssh: {ssh}\n"
+                                 f"server: {self.logs()}") from None
         wait_for(lambda: self.web("/", auth=None)[0] == 401,
                  60, "Caddy and rclone to answer")
 
@@ -215,6 +220,17 @@ class Server:
                    "--filter", f"label=com.docker.compose.project={self.project}",
                    "--filter", f"label=com.docker.compose.service={service}"]).stdout
         return out.split()[0]
+
+    def logs(self, service="gitolite"):
+        """The end of a service's log, also if its container has stopped."""
+        names = run(["podman", "ps", "-aq",
+                     "--filter", f"label=com.docker.compose.project={self.project}",
+                     "--filter", f"label=com.docker.compose.service={service}"],
+                    check=False).stdout.split()
+        if not names:
+            return "(no container)"
+        return run(["podman", "logs", "--tail", "60", names[0]],
+                   check=False).stdout
 
     def exec(self, *command, check=True):
         return run(["podman", "exec", "-u", "git", self.container(), *command],
@@ -450,6 +466,43 @@ class ServerTest(unittest.TestCase):
         p = alice.git("ls-remote", f"ssh://git@localhost:{S.ssh_port}/gitolite-admin",
                       check=False)
         self.assertNotEqual(p.returncode, 0)
+
+    def test_04b_remove_user(self):
+        """All of a user's keys go, also ones never confirmed."""
+        carol = S.users["carol"]
+        dave, dave_pc, dave_new = (S.user(x) for x in
+                                   ("dave", "dave-pc", "dave-new"))
+        dav = S.user("dav")                  # a similar name
+        S.admin.ssh("ukm", "add", "dave", input=dave.pub)
+        S.admin.ssh("ukm", "add", "dav", input=dav.pub)
+        S.admin.ssh("roles", "add", "dave", "uploaders")
+        dave.ssh("htpasswd", input=WEB_PASSWORD + "\n")
+        # a second key, added and confirmed
+        dave.ssh("sskm", "add", "@pc", input=dave_pc.pub)
+        p = dave_pc.ssh("info", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("isn't confirmed", p.stdout)
+        dave_pc.ssh("sskm", "confirm-add", "@pc")
+        self.assertIn("hello dave,", dave_pc.ssh("info").stdout)
+        # a third one, not confirmed
+        dave.ssh("sskm", "add", "@new", input=dave_new.pub)
+        self.assertIn("isn't confirmed",
+                      dave_new.ssh("info", check=False).stdout)
+        p = carol.ssh("remove-user", "dave", check=False)
+        self.assertIn("only admins", p.stdout)
+        self.assertIn("hello dave,", dave.ssh("info").stdout)
+
+        S.admin.ssh("remove-user", "dave")
+        for u in (dave, dave_pc, dave_new):
+            for command in (["info"], ["sskm", "confirm-add", "@new"]):
+                p = u.ssh(*command, check=False)
+                self.assertIn("Permission denied", p.stdout)
+        keys = S.server_git("gitolite-admin", "ls-tree", "-r", "--name-only",
+                            "HEAD", "keydir").split()
+        self.assertEqual([k for k in keys if "dave" in k], [])
+        self.assertNotIn("dave", S.admin.ssh("roles").stdout)
+        self.assertNotIn("dave:", S.exec("cat", "/data/auth/htpasswd").stdout)
+        self.assertIn("hello dav,", dav.ssh("info").stdout)
 
     def test_05_create_needs_creator_role(self):
         alice = S.users["alice"]
@@ -1012,6 +1065,35 @@ class ServerTest(unittest.TestCase):
                    check=False).returncode, 0,
             "a mistyped checkout created a dataset on the server")
 
+    def test_16g_datasets_cannot_switch_on_special_remotes(self):
+        alice, bob = S.users["alice"], S.users["bob"]
+        d = alice.path("remotes")
+        url = f"ssh://git@localhost:{S.ssh_port}/remotes"
+        alice.git("init", "-q", "-b", "main", str(d))
+        alice.git("annex", "init", "x", cwd=d)
+        # a folder that exists here and in the container
+        alice.git("annex", "initremote", "shared", "type=directory",
+                  "directory=/tmp", "encryption=none", "autoenable=true",
+                  cwd=d)
+        (d / "a.txt").write_text("a\n")
+        alice.git("add", "a.txt", cwd=d)
+        alice.git("commit", "-qm", "x", cwd=d)
+        alice.git("push", url, "main", "git-annex", cwd=d)
+        wait_for(lambda: S.exec("cat", "/data/www/remotes/a.txt",
+                                check=False).stdout == "a\n", 60,
+                 "the web copy")
+        self.assertIn("name=shared", S.server_git(
+            "remotes", "show", "git-annex:remote.log"))
+        for folder in ("/data/www/remotes",
+                       "/data/git/repositories/remotes.git"):
+            config = S.exec("git", "-C", folder, "config", "--list").stdout
+            self.assertIn("annex.uuid", config)
+            self.assertNotIn("remote.shared", config)
+        bob.tdata("checkout", "remotes")
+        config = bob.git("config", "--list", cwd=bob.path("remotes")).stdout
+        self.assertIn("annex.uuid", config)
+        self.assertNotIn("remote.shared", config)
+
     def test_17_http_only_folder(self):
         alice = S.users["alice"]
         S.exec("sh", "-c", "mkdir -p /data/www/photos && "
@@ -1027,6 +1109,12 @@ class ServerTest(unittest.TestCase):
         (d / "x.txt").write_text("x\n")
         p = alice.tdata("create", "photos", "photos-new", check=False)
         self.assertIn("served over HTTPS only", p.stdout)
+        # nor below it
+        p = alice.tdata("create", "photos/run1", "photos-new", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("served over HTTPS only", p.stdout)
+        self.assertNotEqual(S.exec("test", "-e", "/data/www/photos/run1",
+                                   check=False).returncode, 0)
         # rclone caches directory listings for 15 s (--dir-cache-time)
         wait_for(lambda: S.web("/photos/a.txt")[1] == b"hi\n", 40,
                  "photos/a.txt on the web")
@@ -1053,6 +1141,19 @@ class ServerTest(unittest.TestCase):
         alice.tdata("create", "run7/calib", "calib")
         wait_for(lambda: text("run7/calib/c.txt") == "calib\n", 60,
                  "the nested dataset's web copy")
+        # only run7's owner can do that
+        bob = S.users["bob"]
+        S.admin.ssh("roles", "add", "bob", "creators")
+        d = bob.path("extra")
+        d.mkdir()
+        (d / "x.txt").write_text("x\n")
+        p = bob.tdata("create", "run7/extra", "extra", check=False)
+        S.admin.ssh("roles", "del", "bob", "creators")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("belongs to 'alice'", p.stdout)
+        self.assertNotEqual(S.exec(
+            "test", "-e", "/data/git/repositories/run7/extra.git",
+            check=False).returncode, 0)
         # both stay reachable for git-annex, not just for git
         self.assertTrue(S.annex_reachable(alice, "run7"))
         self.assertTrue(S.annex_reachable(alice, "run7/calib"))

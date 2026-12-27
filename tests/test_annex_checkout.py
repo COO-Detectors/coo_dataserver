@@ -20,7 +20,7 @@ WEB_ONLY = REPO / "gitolite" / "local" / "commands" / "web-only"
 # Stands in for git-annex: big.bin's content is on the server, and 'get'
 # fails while the file 'broken' exists.
 FAKE_ANNEX = """#!/bin/sh
-echo "$1" >> "$HOME/annex-calls"
+echo "$*" >> "$HOME/annex-calls"
 case $1 in
     init) git config annex.uuid here ;;
     get) [ -e "$HOME/broken" ] && { echo "no space left"; exit 1; }
@@ -110,6 +110,8 @@ class WebCopyTest(unittest.TestCase):
         self.git("--git-dir", self.repos / "run1.git", "branch", "git-annex",
                  "main")
         out = self.worker("all")
+        # nothing a dataset asks for is switched on
+        self.assertRegex(calls.read_text(), r"(?m)^init .*--no-autoenable")
         self.assertIn("no space left", out)
         self.assertIn("no content for 1 file(s), will try again: big.bin", out)
         self.assertTrue((self.www / "run1/a.txt").exists())
@@ -249,6 +251,71 @@ class WebCopyTest(unittest.TestCase):
         shutil.copy(SCRIPT, copy)
         self.assertIn("ERROR", self.cmd("bash", copy, "all"))
         self.assertFalse((self.www / "run1/bad").is_symlink())
+
+    def test_server_repo_is_initialised_without_special_remotes(self):
+        annex = self.tmp / "bin" / "git-annex"
+        annex.parent.mkdir()
+        annex.write_text(FAKE_ANNEX)
+        annex.chmod(0o755)
+        self.env["PATH"] = f"{annex.parent}:{self.env['PATH']}"
+        calls = self.tmp / "annex-calls"
+        settings = Path(self.env["COO_DATASERVER_ENV"])
+        for untrust in ("true", "false"):
+            with self.subTest(UNTRUST_NEW_COPIES=untrust):
+                with settings.open("a") as f:
+                    f.write(f"UNTRUST_NEW_COPIES={untrust}\n")
+                bare = self.repos / f"{untrust}.git"
+                self.git("init", "-q", "--bare", bare)
+                self.cmd("sh", "-c", 'cd "$1" && bash "$2"', "sh", bare,
+                         SCRIPT.with_name("annex-untrust-new"))
+                self.assertRegex(calls.read_text(),
+                                 r"^init .*--no-autoenable.*\n$")
+                calls.unlink()
+
+    # ---- a web copy stays in its own folder ----
+
+    def test_not_published_through_a_link(self):
+        work = self.tmp / "work"
+        self.push("run1", a="1")
+        self.git("clone", "-q", self.repos / "run1.git", work)
+        (work / "jan").mkdir()
+        (work / "jan/data.txt").write_text("original")
+        (work / "latest").symlink_to("jan")
+        self.git("-C", work, "add", "-A")
+        self.git("-C", work, "commit", "-qm", "x")
+        self.git("-C", work, "push", "-q", "origin", "HEAD:main")
+        self.worker("all")
+        self.push("run1/latest", data="other", more="x")
+        self.push("run1/latest/deeper", data="other")
+        for _ in range(2):
+            out = self.worker("all", "--force")
+            self.assertIn("run1/latest: ERROR", out)
+            self.assertIn("run1/latest/deeper: ERROR", out)
+        jan = self.www / "run1/jan"
+        self.assertEqual([x.name for x in jan.iterdir()], ["data.txt"])
+        self.assertEqual((jan / "data.txt").read_text(), "original")
+
+    def test_not_published_below_plain_data(self):
+        f = self.plain("photos/a.txt")
+        self.push("photos/run1", a="1")
+        self.push("photos/x/run1", a="1")
+        self.assertIn("ERROR", self.worker("all"))
+        self.assertEqual([x.name for x in f.parent.iterdir()], ["a.txt"])
+        # also when the plain folder is somebody's git repository
+        self.git("init", "-q", self.www / "code")
+        self.push("code/run1", a="1")
+        self.assertIn("code/run1: ERROR", self.worker("all"))
+        self.assertFalse((self.www / "code/run1").exists())
+
+    def test_group_of_datasets(self):
+        """Plain data that arrives later doesn't stop updates."""
+        self.push("group/run1", a="1")
+        self.push("group/run2", a="1")
+        self.assertNotIn("ERROR", self.worker("all"))
+        self.plain("group/readme.txt")
+        self.push("group/run1", a="2")
+        self.assertNotIn("ERROR", self.worker("all"))
+        self.assertEqual((self.www / "group/run1/a.txt").read_text(), "2")
 
     # ---- plain (HTTP-only) folders ----
 

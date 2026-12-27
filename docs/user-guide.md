@@ -498,11 +498,15 @@ ssh -p 2222 git@HOST web-only
 ```bash
 git clone URL NAME && cd NAME
 git config annex.private true        # before init: the server never records this copy
-git annex init
+git annex init --no-autoenable      # don't switch on special remotes it asks for
 git annex untrust here               # never counted as a backup
 git annex wanted . anything          # 'pull' fetches everything from now on
 git annex get --from origin .
 ```
+
+Keep the `--no-autoenable`: without it, a dataset can make git-annex switch on
+special remotes, and the programs they use, on your computer. If you clone by
+hand, run this `init` before any other `git annex` command.
 
 With `--no-data`: `git annex wanted . present` instead, and no `get`.
 
@@ -517,7 +521,7 @@ git annex find --not --in=here --format='${bytesize}\n' .   # add these up
 
 ```bash
 git clone URL NAME && cd NAME
-git annex init "LABEL (full copy)"
+git annex init --no-autoenable "LABEL (full copy)"
 git annex semitrust here             # counted; set before the server hears of it
 git annex group here backup          # git-annex's standard "keep everything" group
 git annex wanted here standard
@@ -595,7 +599,7 @@ up on the server.
 ```bash
 cd FOLDER
 git init -b main
-git annex init "YOURNAME's original copy"
+git annex init --no-autoenable "YOURNAME's original copy"
 git annex wanted . anything
 printf '* -text\n* annex.largefiles=largerthan=64kb\n.gitattributes annex.largefiles=nothing\n' > .gitattributes
 git annex add . && git add -A . && git commit -m "message"

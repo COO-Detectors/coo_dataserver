@@ -319,6 +319,26 @@ class TestSshSetting(unittest.TestCase):
         os.environ["GIT_SSH_COMMAND"] = "from-env"
         self.assertEqual(Runner().env["GIT_SSH_COMMAND"], "from-env")
 
+    def test_the_current_folders_setting_does_not_count(self):
+        """tdata may be started inside an unrelated repository."""
+        subprocess.run(["git", "init", "-q", "here"], check=True)
+        os.chdir("here")
+        subprocess.run(["git", "config", "core.sshCommand", "from-here"],
+                       check=True)
+        self.assertNotIn("GIT_SSH_COMMAND", Runner().env)
+        self.configure("from-global")
+        self.assertEqual(Runner().env["GIT_SSH_COMMAND"], "from-global")
+        d = self.tmp / "d"
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        show = [sys.executable, "-c",
+                "import os; print(os.environ['GIT_SSH_COMMAND'])"]
+        self.assertEqual(Runner().run(show, cwd=d, capture=True, quiet=True),
+                         "from-global")
+        subprocess.run(["git", "config", "core.sshCommand", "from-d"],
+                       cwd=d, check=True)
+        self.assertEqual(Runner().run(show, cwd=d, capture=True, quiet=True),
+                         "from-d")
+
     def test_a_datasets_own_setting(self):
         self.configure("ssh -i all")
         d = self.tmp / "d"
@@ -602,6 +622,19 @@ class TestCreate(WithTools):
 
 
 class TestCheckout(WithTools):
+    def test_a_dataset_cannot_switch_on_special_remotes(self):
+        for i, action in enumerate((
+                lambda td, d: td.checkout("run42", d),
+                lambda td, d: td.checkout("run42", d, full_copy="daq1"),
+                lambda td, d: td.create("new", d))):
+            with self.subTest(i):
+                td, r = make()
+                action(td, self.tmp / f"d{i}")
+                inits = [a for a, _ in r.calls
+                         if list(a[:3]) == ["git", "annex", "init"]]
+                self.assertEqual(len(inits), 1)
+                self.assertIn("--no-autoenable", inits[0])
+
     def test_private_and_untrusted(self):
         td, r = make()
         td.checkout("run42", self.tmp / "run42")
@@ -690,7 +723,8 @@ class TestCheckout(WithTools):
         td.checkout("run42", self.tmp / "run42", full_copy="daq1")
         self.assertEqual(r.ran("git", "config", "annex.private"), -1)
         self.assertEqual(r.ran("git", "annex", "untrust"), -1)
-        init = r.ran("git", "annex", "init", "-q", "daq1 (full copy)")
+        init = r.ran("git", "annex", "init", "-q", "--no-autoenable",
+                     "daq1 (full copy)")
         semi = r.ran("git", "annex", "semitrust", "here")
         get = r.ran("git", "annex", "get")
         report = r.ran("git", "annex", "sync", "--only-annex", "--no-content",

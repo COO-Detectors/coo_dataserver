@@ -1,0 +1,66 @@
+#!/bin/bash
+# gitolite command: remove a user (admins only).
+#   ssh git@HOST remove-user USER
+# Takes away all of USER's ssh keys (USER.pub, USER@LABEL.pub, and keys added
+# or deleted with sskm but not confirmed yet), their roles and their web
+# password. What they created stays, and still belongs to that name.
+#
+# Can be run again: it removes whatever is left. Like ukm and roles, it
+# changes a clone of the admin repo and saves it with 'gitolite push'.
+set -euo pipefail
+
+die() { echo "FATAL: remove-user: $*" >&2; exit 1; }
+
+[ -n "${GL_USER:-}" ] || die "run this over ssh"
+if [ $# -ne 1 ] || [ "$1" = -h ]; then
+    sed -n '3,6s/^# \{0,1\}//p' "$0" >&2
+    exit 1
+fi
+user=$1
+here=$(cd "$(dirname "$0")" && pwd)
+
+gitolite access -q gitolite-admin "$GL_USER" W any ||
+    die "only admins can remove users"
+[[ $user =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "invalid user name '$user'"
+[ "$user" != "$GL_USER" ] || die "you can't remove yourself"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git clone -q "${GL_REPO_BASE:-$HOME/repositories}/gitolite-admin.git" \
+    "$tmp/admin" 2>/dev/null || die "cannot read the admin repo"
+cd "$tmp/admin"
+
+# The user a key file logs in as: the same rule as gitolite's, plus the
+# names sskm gives to keys that aren't confirmed.
+n=0
+while IFS= read -r -d '' key; do
+    name=${key##*/}
+    name=${name%.pub}
+    name=${name%@*}
+    name=${name#zzz-marked-for-???-}
+    if [ "$name" = "$user" ]; then
+        git rm -q -- "$key"
+        n=$((n + 1))
+    fi
+done < <(git ls-files -z -- 'keydir/*.pub')
+if [ "$n" -gt 0 ]; then
+    git commit -q -m "remove-user: $user (by $GL_USER)"
+    gitolite push -q origin HEAD >/dev/null 2>&1 ||
+        die "saving failed (another change at the same moment?); try again"
+fi
+echo "keys removed: $n"
+
+for role in creators uploaders; do
+    "$here/roles" del "$user" "$role" >/dev/null ||
+        die "could not take away the role '$role'; try again"
+done
+echo "roles removed"
+
+passwords=$(gitolite query-rc HTPASSWD_FILE) || passwords=
+if [ -n "$passwords" ] && [ -f "$passwords" ] &&
+   cut -d: -f1 "$passwords" | grep -qxF -- "$user"; then
+    htpasswd -D "$passwords" "$user" >/dev/null 2>&1 ||
+        die "could not remove the web password; try again"
+    echo "web password removed"
+fi
+echo "done: '$user' can't log in any more"
