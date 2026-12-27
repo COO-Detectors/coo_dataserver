@@ -52,6 +52,7 @@ class FakeRunner(Runner):
                  merge_base="", fail=(), others="", ancestor=False):
         super().__init__(out=self._out)
         self.env = {}                    # don't inherit the tester's ssh setup
+        self.ssh_given = False
         self.calls = []
         self.cwds = []                   # folder of each call
         self.lines = []
@@ -77,6 +78,9 @@ class FakeRunner(Runner):
 
     def output(self):
         return "\n".join(self.lines)
+
+    def _ssh_config(self, *scope, cwd=None):
+        return ""
 
     def ran(self, *prefix):
         """Index of the first recorded command starting with prefix, or -1."""
@@ -223,7 +227,8 @@ class TestSsh(unittest.TestCase):
         self.assertEqual(argv[-1], "htpasswd")
 
     def test_runner_tells_annex_to_use_git_ssh(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(Runner, "_ssh_config", return_value="")):
             r = Runner(batch=True)
         self.assertEqual(r.env["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
         self.assertEqual(r.env["GIT_ANNEX_USE_GIT_SSH"], "1")
@@ -244,12 +249,95 @@ class TestSsh(unittest.TestCase):
                 ("ssh -o batchmode=no", "ssh -o batchmode=no"),
                 ("plink.exe -batch", "plink.exe -batch"),
                 ("", "ssh" + on)):
-            with self.subTest(given=given), mock.patch.dict(
-                    os.environ, {"GIT_SSH_COMMAND": given}, clear=True):
+            with (self.subTest(given=given),
+                  mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": given},
+                                  clear=True),
+                  mock.patch.object(Runner, "_ssh_config", return_value="")):
                 self.assertEqual(Runner(batch=True).env["GIT_SSH_COMMAND"],
                                  want)
                 # a terminal can ask
                 self.assertEqual(Runner().env["GIT_SSH_COMMAND"], given)
+
+    def test_split_command(self):
+        for command, want in (
+                ("C:/Windows/ssh.exe -p 1", ["C:/Windows/ssh.exe", "-p", "1"]),
+                ("C:\\Windows\\ssh.exe", ["C:\\Windows\\ssh.exe"]),
+                ('"C:/Program Files/ssh.exe" -v',
+                 ["C:/Program Files/ssh.exe", "-v"]),
+                ("'C:\\Program Files\\ssh.exe'",
+                 ["C:\\Program Files\\ssh.exe"])):
+            with self.subTest(command):
+                self.assertEqual(core.split_command(command, True), want)
+        self.assertEqual(core.split_command("ssh -i 'a b'", False),
+                         ["ssh", "-i", "a b"])
+
+
+class TestSshSetting(unittest.TestCase):
+    """Which ssh do git, git-annex and tdata itself use? (real git)"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        (self.tmp / "gitconfig").write_text("")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_SSH", "GIT_SSH_COMMAND",
+                            "GIT_ANNEX_USE_GIT_SSH")}
+        env.update(GIT_CONFIG_GLOBAL=str(self.tmp / "gitconfig"),
+                   GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CEILING_DIRECTORIES=str(self.tmp))
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        cwd = os.getcwd()               # not in this repository
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+
+    def configure(self, value):
+        subprocess.run(["git", "config", "--global", "core.sshCommand",
+                        value], check=True)
+
+    def test_nothing_set(self):
+        r = Runner()
+        self.assertNotIn("GIT_SSH_COMMAND", r.env)
+        self.assertNotIn("GIT_ANNEX_USE_GIT_SSH", r.env)
+
+    def test_core_sshcommand(self):
+        self.configure("C:/W/ssh.exe")
+        r = Runner()
+        self.assertEqual(r.env["GIT_SSH_COMMAND"], "C:/W/ssh.exe")
+        self.assertEqual(r.env["GIT_ANNEX_USE_GIT_SSH"], "1")
+        self.assertEqual(Runner(batch=True).env["GIT_SSH_COMMAND"],
+                         "C:/W/ssh.exe -o BatchMode=yes")
+
+    def test_order_is_the_same_as_gits(self):
+        os.environ["GIT_SSH"] = "/a b/ssh"
+        self.assertEqual(Runner(batch=True).env["GIT_SSH_COMMAND"],
+                         "'/a b/ssh' -o BatchMode=yes")
+        self.configure("from-config")
+        self.assertEqual(Runner().env["GIT_SSH_COMMAND"], "from-config")
+        os.environ["GIT_SSH_COMMAND"] = "from-env"
+        self.assertEqual(Runner().env["GIT_SSH_COMMAND"], "from-env")
+
+    def test_a_datasets_own_setting(self):
+        self.configure("ssh -i all")
+        d = self.tmp / "d"
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        subprocess.run(["git", "config", "core.sshCommand", "ssh -i k"],
+                       cwd=d, check=True)
+        show = [sys.executable, "-c",
+                "import os; print(os.environ['GIT_SSH_COMMAND'])"]
+        for batch, extra in ((False, ""), (True, " -o BatchMode=yes")):
+            r = Runner(batch=batch)
+            self.assertEqual(
+                r.run(show, cwd=d, capture=True, quiet=True),
+                "ssh -i k" + extra)
+            self.assertEqual(
+                r.run(show, cwd=self.tmp, capture=True, quiet=True),
+                "ssh -i all" + extra)
+        os.environ["GIT_SSH_COMMAND"] = "from-env"
+        self.assertEqual(Runner().run(show, cwd=d, capture=True, quiet=True),
+                         "from-env")
 
 
 class TestWebPassword(unittest.TestCase):
