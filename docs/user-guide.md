@@ -171,8 +171,34 @@ The first time, ssh asks whether to trust the server's key; answer `yes`.
 at all):
 
 - macOS / Linux: `ssh-add` (once per login).
-- Windows: <!-- TODO: test and write the steps. Windows' own ssh-agent
-  service and Git for Windows' bundled ssh don't share keys by default. -->
+- Windows: once per computer, as below. Windows then remembers the key, also
+  after a restart.
+
+**Windows: loading your key**
+
+1. Turn on Windows' ssh agent. Open PowerShell **as administrator**
+   (right-click it in the Start menu) and run:
+   ```powershell
+   Set-Service ssh-agent -StartupType Automatic
+   Start-Service ssh-agent
+   ```
+2. In a normal PowerShell window, load your key and type its passphrase:
+   ```powershell
+   ssh-add
+   ```
+3. Git for Windows comes with its own ssh, which can't use that agent. Tell
+   git to use Windows' ssh instead (with `/`, not `\`):
+   ```powershell
+   git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
+   ```
+4. Check: `ssh-add -l` lists your key, and `tdata list` doesn't ask for a
+   passphrase.
+
+If you aren't an administrator on that computer, ask whoever is to do step 1.
+Step 3 applies to everything you use git for. If you use `git annex` without
+`tdata`, see the start of [section 11](#11-doing-it-with-git-and-git-annex-directly).
+<!-- TODO: steps not yet tried from start to finish on a new Windows
+     computer. -->
 
 ## 6. Everyday use: the command line
 
@@ -404,7 +430,7 @@ instead.
 
 | Message | What to do |
 |---|---|
-| `Permission denied (publickey)` | The server doesn't know your key, or ssh is using a different one. Check that the admin has added you, and that your key is loaded (`ssh-add -l`). Test with `ssh -p 2222 git@coo-nas.caltech.edu info`. |
+| `Permission denied (publickey)` | The server doesn't know your key, or ssh isn't using it. Run `ssh -p 2222 git@coo-nas.caltech.edu info`. **If that greets you by name**, your key is fine but `tdata` can't use it: load it into the agent, and on Windows also do step 3 there (section 5). **If it's refused too**, check that the admin has added you, then send them the output of `ssh-keygen -lf` followed by the path of your `.pub` file. |
 | `Host key verification failed` | This computer hasn't connected to the server before, and the window can't ask about it. Run `tdata list` once in a terminal and answer `yes`. If it worked before, ask the admin. |
 | `You have local changes` (from `pull`) | Files you changed also changed on the server. See `tdata pull` in section 6. |
 | `these files changed both here and on the server` | Somebody else changed the same small file. Nothing was sent and your version is still here; the message lists the commands that combine the two. |
@@ -449,8 +475,16 @@ does you can do by hand. The lines below are what each command runs (with
 `HOST` = `coo-nas.caltech.edu`, `URL` = `ssh://git@HOST:2222/NAME`).
 
 If you set `GIT_SSH_COMMAND` (e.g. to pick a key), also set
-`GIT_ANNEX_USE_GIT_SSH=1`, or git-annex ignores it. `tdata` does this for
-you.
+`GIT_ANNEX_USE_GIT_SSH=1`, or git-annex ignores it. It always ignores git's
+`core.sshCommand` setting, so if you use that (as in section 5 for Windows),
+set both variables to the same ssh:
+
+```powershell
+$env:GIT_SSH_COMMAND = "C:/Windows/System32/OpenSSH/ssh.exe"
+$env:GIT_ANNEX_USE_GIT_SSH = "1"
+```
+
+`tdata` does all this for you.
 
 **`tdata list`**: what you can read (R) and write (W), and web-only folders
 
