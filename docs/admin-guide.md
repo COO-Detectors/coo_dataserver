@@ -324,9 +324,26 @@ docker compose exec -u git gitolite annex-checkout all --force
 
 Common problems:
 
-- **A user gets `Permission denied (publickey)`.** Check `ukm list` for
-  their key, and ask them to run `ssh -p 2222 git@HOST info` to see which
-  name the server knows them as.
+- **A user gets `Permission denied (publickey)`.** Their computer didn't
+  offer a key that the server knows.
+  1. Run `ssh git@HOST ukm list`. If they aren't in it, add their key.
+  2. Ask them for the fingerprint of the key they're using, and compare it
+     with the one in the list:
+     ```bash
+     ssh-keygen -lf ~/.ssh/id_ed25519.pub
+     ```
+     If it's different, they sent you another key. Add this one too, with a
+     label (`ukm add alice@laptop`).
+  3. If it's the same, their ssh isn't offering that key. In the output of
+     `ssh -v -p 2222 git@HOST info`, the lines `Offering public key` show
+     which ones it tries. Usually the key isn't in the agent, or has an
+     unusual file name (then `ssh -i FILE`, or `IdentityFile` in
+     `~/.ssh/config`).
+  4. If that command works but `tdata` is refused, git is using another ssh.
+     That's common on Windows: see
+     [first-time setup](user-guide.md#5-first-time-setup) in the user guide.
+- **A user logs in under the wrong name.** `ssh -p 2222 git@HOST info`
+  greets them by the name their key belongs to.
 - **A dataset isn't on the web.** Check the annex-checkout log, and whether
   `httpshare.enabled = false` is set for it. A brand-new dataset appears
   within seconds of the push.
