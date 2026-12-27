@@ -71,10 +71,22 @@ fingerprint() {
     } | sha1sum | cut -d' ' -f1
 }
 
+# Is $WWW_ROOT/REPO, or a folder above it, a link? Following it would lead
+# into somebody else's files.
+through_link() {
+    local path=$WWW_ROOT part parts
+    IFS=/ read -ra parts <<< "$1"
+    for part in "${parts[@]}"; do
+        path+=/$part
+        [ -L "$path" ] && return 0
+    done
+    return 1
+}
+
 # Is $WWW_ROOT/REPO a web copy made by this script? Reads the config file
 # directly, so git doesn't go looking in parent folders.
 is_ours() {
-    [ -d "$WWW_ROOT/$1/.git" ] &&
+    ! through_link "$1" && [ -d "$WWW_ROOT/$1/.git" ] &&
         [ "$(git config --file "$WWW_ROOT/$1/.git/config" \
                 --get remote.origin.url 2>/dev/null)" = "$REPO_BASE/$1.git" ]
 }
@@ -84,6 +96,19 @@ has_loose_files() {
     [ -n "$(find "$1" -mindepth 1 \
         \( -type d -exec test -e '{}/.git' \; -prune \) -o \
         \( ! -type d -print -quit \) )" ]
+}
+
+# Is REPO's place below a folder of plain data? (Web copies, and folders that
+# only group web copies, are fine.)
+below_plain_data() {
+    local dir=$1
+    while [[ $dir == */* ]]; do
+        dir=${dir%/*}
+        is_ours "$dir" && return 1
+        [ -e "$WWW_ROOT/$dir/.git" ] && return 0
+        [ -d "$WWW_ROOT/$dir" ] && has_loose_files "$WWW_ROOT/$dir" && return 0
+    done
+    return 1
 }
 
 # Does REPO need a refresh? (cheap; used by 'all')
@@ -192,7 +217,15 @@ refresh() {
         return
     fi
 
+    if through_link "$REPO"; then
+        log "ERROR: $co is, or is below, a link; not publishing this dataset"
+        return 1
+    fi
     if ! is_ours "$REPO"; then
+        if below_plain_data "$REPO"; then
+            log "ERROR: $co is inside a folder of plain data; not publishing this dataset"
+            return 1
+        fi
         # A folder that only groups other web copies (run1/calib) is fine.
         if [ -e "$co/.git" ] || { [ -e "$co" ] && has_loose_files "$co"; }; then
             log "ERROR: $co exists but is not this dataset's web copy; move it away"
@@ -202,6 +235,12 @@ refresh() {
         create_checkout "$bare" "$co" || { log "ERROR: cannot create $co"; return 1; }
     fi
     cd "$co" || return 1
+    # Everything below works in this folder, so make sure it's the right one
+    # even if a link appeared since the check above.
+    if [ "$(pwd -P)" != "$(cd "$WWW_ROOT" && pwd -P)/$REPO" ]; then
+        log "ERROR: $co leads somewhere else; not publishing this dataset"
+        return 1
+    fi
     git fetch -q --prune origin || { log "ERROR: fetch failed"; return 1; }
 
     local annex=false
@@ -213,7 +252,9 @@ refresh() {
         git config annex.private true
         git config annex.hardlink true
         git config annex.thin true
-        git annex init -q "http checkout" || { log "ERROR: git annex init failed"; return 1; }
+        # --no-autoenable: a dataset can ask for special remotes, and with them
+        # programs, to be switched on; never here.
+        git annex init -q --no-autoenable "http checkout" || { log "ERROR: git annex init failed"; return 1; }
     fi
 
     if ! ref=$(pick_ref "$bare"); then

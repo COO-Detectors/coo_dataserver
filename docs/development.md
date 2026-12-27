@@ -25,6 +25,7 @@ tests, CI and releases, and what's been tested. How it works inside is in
 | `client/` | the `coo-tdata` Python package: `src/tdata/{core,cli,gui}.py`, unit tests in `client/tests/` |
 | `tests/test_server.py` | integration test: real image, real compose file, two layers of users |
 | `tests/test_annex_checkout.py` | the web-copy worker on its own: what it may change or delete |
+| `tests/test_gitolite_local.py` | our gitolite triggers and `remove-user` on their own |
 | `docs/` | user, admin, deployment, implementation and development docs |
 | `.github/workflows/` | `tests.yml` (every push and PR), `release.yml` (`v*` tags) |
 
@@ -75,6 +76,13 @@ these too; on their own:
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_annex*' -v
+```
+
+**Tests of our gitolite additions** (the triggers and `remove-user`, with
+stand-ins for gitolite; bash, perl and git), also part of the command below:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_gitolite*' -v
 ```
 
 **Server integration test** (Linux with podman, podman-compose, git,
@@ -188,6 +196,12 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   passwords working;
 - `ukm` adds users; FlatKeys rejects `team/carol`, `carol@lap.top`,
   `Carol_X`; non-admins can't run `ukm` or read `gitolite-admin`;
+- `remove-user`: all of a user's keys (also unconfirmed `sskm` ones), roles and
+  web password go; a user with a similar name is unaffected; unconfirmed keys
+  can only run `sskm`;
+- a dataset's special remotes aren't switched on in the server's repo, the web
+  copy or a `tdata checkout`;
+- names below another user's dataset or an HTTP-only folder are refused;
 - `roles`: list for anyone, changes for admins only; `tdata create` refused
   until `roles add USER creators`; readers' `tdata update` refused before
   committing and raw `git push` denied; uploaders' updates reach other

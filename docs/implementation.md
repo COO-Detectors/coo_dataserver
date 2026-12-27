@@ -93,7 +93,8 @@ storing everything twice.
 
 [gitolite/gitolite.rc](../gitolite/gitolite.rc) enables these commands over
 ssh: `help`, `desc`, `info`, `perms`, `writable`, `git-config`,
-`git-annex-shell`, `ukm`, `sskm`, `htpasswd`, `web-only` and `roles`. It
+`git-annex-shell`, `ukm`, `sskm`, `htpasswd`, `web-only`, `roles` and
+`remove-user`. It
 also allows `httpshare.*` repo config from gitolite.conf
 (`GIT_CONFIG_KEYS`), and defines the per-dataset `READERS` and `WRITERS`
 roles that `perms` manages.
@@ -128,9 +129,11 @@ letters, digits, `_`, `.`, `-`, `+` and `/`, starting with a letter or digit
 | File | Kind | Does |
 |---|---|---|
 | `commands/roles` | command | `roles add/del USER creators|uploaders`: rewrites `conf/roles.conf` in the admin repo and runs `gitolite push`, as ukm does |
+| `commands/remove-user` | command | removes a user's keys (also `sskm`'s unconfirmed ones in `keydir/zzz-marked/`), roles and web password |
 | `commands/web-only` | command | lists HTTP-only folders (used by `tdata list`) |
-| `lib/Gitolite/Triggers/FlatKeys.pm` | INPUT trigger | rejects `ukm add`/`sskm` key names that aren't flat (`USER.pub`, `USER@LABEL.pub`) |
+| `lib/Gitolite/Triggers/FlatKeys.pm` | INPUT trigger | rejects `ukm add`/`sskm` key names that aren't flat (`USER.pub`, `USER@LABEL.pub`); lets keys that aren't confirmed run only `sskm` |
 | `lib/Gitolite/Triggers/HttpOnly.pm` | INPUT trigger | stops git and git-annex access to HTTP-only names with a message |
+| `lib/Gitolite/Triggers/NewDataset.pm` | PRE_CREATE trigger | refuses new names below somebody else's dataset or an HTTP-only folder, or above somebody else's dataset |
 | `hooks/common/post-receive` | repo hook | after every push: if the git-annex branch changed, untrusts new copies (`/usr/local/bin/annex-untrust-new`); then queues a web-copy refresh |
 | `hooks/common/post-update-annex` | repo hook | same, when git-annex records new content (e.g. `git annex copy --to` with no push) |
 | `triggers/annex-checkout-all` | POST_COMPILE trigger | after a gitolite-admin push (and at start), refreshes all changed repos in the background |
@@ -199,6 +202,11 @@ step with each bare repo:
   the log ([server/annex-unsafe-links](../server/annex-unsafe-links)). They
   are filtered out before the checkout, so they never exist in `data/www`.
   Absolute links and links with `..` after a folder name are left out too.
+- **Only its own place:** a dataset isn't published if its folder is, or is
+  below, a link, or if it would be new inside a folder of plain data. Plain
+  data that arrives next to an existing web copy doesn't stop its updates.
+  The log says why. (The `NewDataset` trigger already refuses such names when
+  a dataset is created; a link or plain folder can appear later.)
 - **Nested names:** datasets `run1` and `run1/calib` can both exist; the
   second one's web copy sits inside the first one's folder, and refreshing
   or removing one leaves the other. If `run1` also has its own `calib`
@@ -311,7 +319,9 @@ Design points:
 - **ssh.** git, git-annex and `tdata`'s own gitolite commands use the same
   ssh, chosen in git's order: `GIT_SSH_COMMAND`, `core.sshCommand`,
   `GIT_SSH`. git-annex doesn't read `core.sshCommand`, so `Runner` passes it
-  on as `GIT_SSH_COMMAND`, with `GIT_ANNEX_USE_GIT_SSH=1`. A dataset's own
+  on as `GIT_SSH_COMMAND`, with `GIT_ANNEX_USE_GIT_SSH=1`. It reads only the
+  global and system settings, not those of the repository it happens to be
+  started in. A dataset's own
   `core.sshCommand` counts for git and git-annex in that dataset. The
   GUI adds `-o BatchMode=yes` to it (if it's OpenSSH), so keys with a
   passphrase must be in an agent.
@@ -376,6 +386,14 @@ first start: a server first started with an older image keeps its
 
 ## Security notes
 
+- A dataset can ask git-annex to switch on special remotes, and those can run
+  programs. So every `git annex init`, here and in `tdata`, has
+  `--no-autoenable` (git-annex 10.20220624 or newer). `annex-untrust-new`
+  initialises the server's repo even with `UNTRUST_NEW_COPIES=false`, so that
+  git-annex-shell doesn't do it without that option.
+- A key added or deleted with `sskm` but not confirmed logs in as
+  `zzz-marked-for-add-USER` (or `-del-`), which `@all` in gitolite.conf
+  includes. `FlatKeys` lets such names run only `sskm`.
 - The web password file is mounted in the rclone container, so anything that
   makes rclone read outside `data/www` would expose it. Links in datasets
   are filtered (see [the web copy](#the-web-copy-annex-checkout)); links in

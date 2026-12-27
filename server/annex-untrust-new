@@ -15,17 +15,20 @@ set -u
 
 # shellcheck source=/dev/null
 . "${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}" 2>/dev/null || true
-[ "${UNTRUST_NEW_COPIES:-true}" = true ] || exit 0
-
 # This hook only runs when a git-annex branch was pushed. On a dataset's
 # first push the server's repo isn't initialised yet (git-annex-shell
 # would do it on the first content transfer); do it now, so copies listed
-# in that first push are handled too.
+# in that first push are handled too. --no-autoenable: a dataset can ask for
+# special remotes, and with them programs, to be switched on; never here.
+# (Also with UNTRUST_NEW_COPIES off, or git-annex-shell would do it, without
+# that option.)
 self=$(git config annex.uuid 2>/dev/null || true)
 if [ -z "$self" ]; then
-    git annex init -q "coo-dataserver (master copy)" >/dev/null 2>&1 || exit 0
+    git annex init -q --no-autoenable "coo-dataserver (master copy)" >/dev/null 2>&1 || exit 0
     self=$(git config annex.uuid 2>/dev/null) || exit 0
 fi
+
+[ "${UNTRUST_NEW_COPIES:-true}" = true ] || exit 0
 
 uuids() { git cat-file -p "refs/heads/git-annex:$1" 2>/dev/null | awk 'NF {print $1}' | sort -u; }
 for u in $(comm -23 <(uuids uuid.log) <(uuids trust.log)); do

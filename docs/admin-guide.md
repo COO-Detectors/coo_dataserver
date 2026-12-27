@@ -44,7 +44,7 @@ This guide covers what we use; gitolite's documentation has the rest:
 | **creators** | also create new datasets; they own what they create |
 | a dataset's **owner** (its creator) | push to it; let others push to it (`perms`) |
 | **uploaders** | push to every dataset |
-| **admins** | manage keys (`ukm`) and roles (`roles`), and the admin repo |
+| **admins** | manage keys (`ukm`) and roles (`roles`), remove users (`remove-user`), and the admin repo |
 
 The admin named at first start (`ADMIN_NAME`, default `admin`) is in both
 roles. Admins are whoever can write to the admin repo; there is one admin
@@ -64,8 +64,19 @@ ssh git@HOST ukm list
 ssh git@HOST ukm del alice@laptop
 ```
 
-Removing a user's last key locks them out. Anything they created stays;
-their roles and per-dataset rights stay listed until you remove them.
+**Removing a user:**
+
+```bash
+ssh git@HOST remove-user alice
+```
+
+This removes all their keys (also ones added with `sskm` and never
+confirmed), their roles and their web password. It can be run again if it
+stops halfway. Don't use `ukm del` for this: it leaves the rest in place.
+
+Datasets they created stay, and still belong to that name, and so do rights
+given with `perms`. So don't give the name to somebody else. If you made them
+an admin, also take them out of `conf/gitolite.conf`.
 
 **Users: `sskm`** (self-service: their own extra keys, once they have one
 working key)
@@ -101,6 +112,9 @@ ssh git@HOST roles del carol uploaders
 
 - The user doesn't need a key yet; the role waits for them.
 - Taking `creators` away doesn't affect datasets they already own.
+- Names can be nested (`run1/calib`). Only the owner of `run1` can create
+  datasets below it, and nobody can create `run1` while somebody else has a
+  dataset below that name.
 - `tdata list` and `tdata status` show users what they can do, and the
   `tdata` window greys out what they can't.
 
@@ -128,8 +142,7 @@ their user name. Users without a password have no web access.
 
 Passwords are stored with bcrypt in `data/auth/htpasswd` on the server. To
 take away someone's web access, delete their line from that file; rclone
-notices the change. Removing their keys alone doesn't remove their web
-password.
+notices the change. `remove-user` does this too; `ukm del` doesn't.
 
 ## Copies and trust (full copies, DAQ machines)
 
@@ -253,7 +266,8 @@ rsync -a run-photos/ server:/volume1/docker/coo_dataserver/data/www/run-photos/
 It's served at `WEB_URL/run-photos/` with the same logins. `tdata list`
 shows it as "web only", and anyone trying to clone or push to that name is
 told to use the web address instead. The server never changes these
-folders, and no dataset can be created with the same name. Delete the
+folders, and no dataset can be created with the same name or below it
+(`run-photos/run1`). Delete the
 folder to unpublish it. Links (symlinks) in these folders are followed, so
 don't copy in folders from people you don't trust without checking for links.
 

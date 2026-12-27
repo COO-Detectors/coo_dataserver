@@ -40,6 +40,13 @@ $ENV{GIT_ANNEX_SHELL_APPENDONLY} = 'true';
         'HttpOnly::input',
     ],
 
+    # Who may create a dataset below or above another one's name, and none in
+    # HTTP-only folders; see local/lib/Gitolite/Triggers/NewDataset.pm.
+    # ('no-create-on-read' below adds to this list.)
+    PRE_CREATE => [
+        'NewDataset::pre_create',
+    ],
+
     # After every gitolite-admin push (and at container start): bring every
     # checkout in line with the config (new repos, disabled repos, deletions).
     POST_COMPILE => [
@@ -63,6 +70,7 @@ $ENV{GIT_ANNEX_SHELL_APPENDONLY} = 'true';
         # a name in 'git clone' or 'tdata checkout' would create it, empty.
         'no-create-on-read',
         'roles',    # admins: who may create datasets / push to all of them
+        'remove-user', # admins: remove all keys, roles, web password of a user
     ],
 );
 
