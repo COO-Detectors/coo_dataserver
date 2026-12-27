@@ -108,6 +108,15 @@ def without_prompts(ssh):
     return ssh + " -o BatchMode=yes"
 
 
+def split_command(command, windows=os.name == "nt"):
+    """A command line as a list. On Windows, keep backslashes: they're part
+    of paths there."""
+    if not windows:
+        return shlex.split(command)
+    return [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x
+            for x in shlex.split(command, posix=False)]
+
+
 def _print(line):
     print(line, flush=True)
 
@@ -119,26 +128,66 @@ class Runner:
         self.out = out
         self.env = dict(os.environ)
         self.env.setdefault("GIT_TERMINAL_PROMPT", "0" if batch else "1")
-        if batch:
-            # No terminal for a passphrase prompt: fail fast instead of
-            # hanging. Use ssh-agent (or a key without passphrase).
-            self.env["GIT_SSH_COMMAND"] = without_prompts(
-                self.env.get("GIT_SSH_COMMAND") or "ssh")
-        if self.env.get("GIT_SSH_COMMAND") or self.env.get("GIT_SSH"):
-            # git-annex ignores GIT_SSH_COMMAND unless told to use it; keep
-            # git and git-annex on the same ssh command.
-            self.env.setdefault("GIT_ANNEX_USE_GIT_SSH", "1")
+        self.batch = batch
+        # git, git-annex and tdata's own ssh calls should all use the same
+        # ssh. git-annex doesn't read git's core.sshCommand, so pass that on
+        # in the environment. (Same order as git: GIT_SSH_COMMAND, then
+        # core.sshCommand, then GIT_SSH.)
+        self.ssh_given = bool(self.env.get("GIT_SSH_COMMAND"))
+        ssh = self.env.get("GIT_SSH_COMMAND") or self._ssh_config()
+        if not ssh and self.env.get("GIT_SSH"):
+            ssh = shlex.quote(self.env["GIT_SSH"])
+        self._use_ssh(self.env, ssh)
+        self.local_ssh = {}             # folder: its own core.sshCommand
         self.flags = 0
         if batch and os.name == "nt":
             self.flags = subprocess.CREATE_NO_WINDOW
 
+    def _ssh_config(self, *scope, cwd=None):
+        """git's core.sshCommand, or ""."""
+        try:
+            p = subprocess.run(
+                ["git", "config", *scope, "--get", "core.sshCommand"],
+                cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW
+                if self.batch and os.name == "nt" else 0)
+        except OSError:                 # no git, or no such folder
+            return ""
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+    def _use_ssh(self, env, ssh):
+        if self.batch:
+            # No terminal for a passphrase prompt: fail fast instead of
+            # hanging. Use ssh-agent (or a key without passphrase).
+            ssh = without_prompts(ssh or "ssh")
+        if ssh:
+            env["GIT_SSH_COMMAND"] = ssh
+            # git-annex ignores GIT_SSH_COMMAND unless told to use it
+            env.setdefault("GIT_ANNEX_USE_GIT_SSH", "1")
+
+    def _env_for(self, cwd):
+        """The environment for a command in this folder: a dataset may have
+        a core.sshCommand of its own."""
+        if self.ssh_given or cwd is None:
+            return self.env
+        key = str(cwd)
+        if key not in self.local_ssh:
+            self.local_ssh[key] = self._ssh_config("--local", cwd=cwd)
+        if not self.local_ssh[key]:
+            return self.env
+        env = dict(self.env)
+        self._use_ssh(env, self.local_ssh[key])
+        return env
+
     def run(self, args, cwd=None, check=True, capture=False, quiet=False,
             input=None):
+        env = self._env_for(cwd)
         if not quiet:
             self.out("$ " + " ".join(shlex.quote(a) for a in args))
         try:
             proc = subprocess.Popen(
-                args, cwd=cwd, env=self.env,
+                args, cwd=cwd, env=env,
                 stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace", creationflags=self.flags)
@@ -508,9 +557,8 @@ class Tdata:
         """ssh argv for running a gitolite command on the server."""
         u = urlsplit(self.server() if "://" in self.server()
                      else "ssh://" + self.server().rstrip(":"))
-        # Same ssh command git and git-annex use (GIT_SSH_COMMAND, if set).
-        args = shlex.split(self.r.env.get("GIT_SSH_COMMAND") or "ssh",
-                           posix=(os.name != "nt"))
+        # Same ssh command git and git-annex use (see Runner).
+        args = split_command(self.r.env.get("GIT_SSH_COMMAND") or "ssh")
         if u.port:
             args += ["-p", str(u.port)]
         return args + [f"{u.username or 'git'}@{u.hostname}", *command]

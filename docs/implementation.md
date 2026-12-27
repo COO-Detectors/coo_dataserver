@@ -308,8 +308,11 @@ Design points:
   create, W = may push). `create` and `update` stop before changing anything
   if the user lacks the right; the GUI greys out the buttons (checked in a
   background thread, debounced).
-- **ssh.** gitolite commands use the same ssh as git (`GIT_SSH_COMMAND`, if
-  set); `tdata` sets `GIT_ANNEX_USE_GIT_SSH=1` so git-annex does too. The
+- **ssh.** git, git-annex and `tdata`'s own gitolite commands use the same
+  ssh, chosen in git's order: `GIT_SSH_COMMAND`, `core.sshCommand`,
+  `GIT_SSH`. git-annex doesn't read `core.sshCommand`, so `Runner` passes it
+  on as `GIT_SSH_COMMAND`, with `GIT_ANNEX_USE_GIT_SSH=1`. A dataset's own
+  `core.sshCommand` counts for git and git-annex in that dataset. The
   GUI adds `-o BatchMode=yes` to it (if it's OpenSSH), so keys with a
   passphrase must be in an agent.
 - **Windows.** No symlinks, so git-annex uses an "adjusted unlocked"
