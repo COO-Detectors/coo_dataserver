@@ -27,6 +27,10 @@ def ask_download(what, read=input):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    # On Windows, output to a file or pipe can't hold every character: show
+    # "?" for those rather than stop halfway.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     p = argparse.ArgumentParser(
         prog="tdata", description="Share detector test data via git-annex.")
     p.add_argument("--version", action="version", version=__version__)
