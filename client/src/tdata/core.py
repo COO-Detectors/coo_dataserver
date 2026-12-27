@@ -123,6 +123,11 @@ def split_command(command, windows=os.name == "nt"):
             for x in shlex.split(command, posix=False)]
 
 
+# git, git-annex and the server use UTF-8 on every system. Without this,
+# Python would use the code page on Windows and garble names and passwords.
+TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+
 def _print(line):
     print(line, flush=True)
 
@@ -159,7 +164,7 @@ class Runner:
             p = subprocess.run(
                 ["git", "config", *scope, "--get", "core.sshCommand"],
                 cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, errors="replace",
+                capture_output=True, **TEXT,
                 creationflags=subprocess.CREATE_NO_WINDOW
                 if self.batch and os.name == "nt" else 0)
         except OSError:                 # no git, or no such folder
@@ -200,7 +205,7 @@ class Runner:
                 args, cwd=cwd, env=env,
                 stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, errors="replace", creationflags=self.flags)
+                creationflags=self.flags, **TEXT)
         except FileNotFoundError:
             raise TdataError(f"'{args[0]}' is not installed or not on PATH")
         if input is not None:

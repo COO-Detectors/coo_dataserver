@@ -325,6 +325,9 @@ Design points:
   `core.sshCommand` counts for git and git-annex in that dataset. The
   GUI adds `-o BatchMode=yes` to it (if it's OpenSSH), so keys with a
   passphrase must be in an agent.
+- **UTF-8.** `Runner` exchanges UTF-8 with every command it runs. Python's
+  default on Windows is the code page, which garbles folder names, file names
+  and web passwords with characters like `é`.
 - **Windows.** No symlinks, so git-annex uses an "adjusted unlocked"
   branch. `create` runs `git annex adjust --unlock` when the filesystem is
   crippled; `clone`/`init` do it automatically for checkouts. On such a

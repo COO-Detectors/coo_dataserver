@@ -360,6 +360,75 @@ class TestSshSetting(unittest.TestCase):
                          "from-env")
 
 
+class TestEncoding(unittest.TestCase):
+    """git, git-annex and the server use UTF-8. Python would use Windows'
+    own code page there unless told otherwise."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        (self.tmp / "gitconfig").write_text("")
+        popen = subprocess.Popen
+
+        def on_windows(*args, **kw):
+            if kw.get("text") and not kw.get("encoding"):
+                kw["encoding"] = "cp1252"
+            return popen(*args, **kw)
+
+        for p in (mock.patch.dict(os.environ, {
+                      "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"),
+                      "GIT_CONFIG_NOSYSTEM": "1"}),
+                  mock.patch.object(core.subprocess, "Popen", on_windows)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_folder_names(self):
+        d = self.tmp / "José Á" / "run Ω"
+        d.mkdir(parents=True)
+        r = Runner(out=lambda line: None)
+        r.git("init", "-q", cwd=d)
+        r.git("config", "annex.uuid", "x", cwd=d)
+        self.assertTrue(Tdata(r).dataset_dir(d).samefile(d))
+
+    def test_input_and_output(self):
+        echo = [sys.executable, "-c", "import sys; "
+                "sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+        names = "scan Ω.fits\0µm é.fits\0"
+        self.assertEqual(Runner().run(echo, input=names, capture=True,
+                                      quiet=True), names)
+
+    def test_web_password(self):
+        r = Runner(out=lambda line: None)
+        td = Tdata(r)
+        got = self.tmp / "got"
+        save = [sys.executable, "-c", "import sys; open(sys.argv[1], 'wb')"
+                ".write(sys.stdin.buffer.read())", str(got)]
+        with (mock.patch.object(td, "whoami", return_value="alice"),
+              mock.patch.object(td, "_ssh", return_value=save)):
+            td.web_password("pässwörd-Ω-1")
+        self.assertEqual(got.read_bytes().strip(), "pässwörd-Ω-1".encode())
+
+    def test_ssh_setting(self):
+        ssh = "C:/José Á/ssh.exe"
+        (self.tmp / "gitconfig").write_text(
+            f'[core]\n\tsshCommand = "{ssh}"\n', encoding="utf-8")
+        self.assertEqual(Runner().env["GIT_SSH_COMMAND"], ssh)
+
+    def test_printing_to_a_file_or_pipe(self):
+        """The terminal shows everything, but a pipe has the code page."""
+        with mock.patch.dict(os.environ, {
+                "PYTHONIOENCODING": "cp1252",
+                "PYTHONPATH": str(Path(core.__file__).parents[1])}):
+            p = subprocess.run(
+                [sys.executable, "-c", "from tdata import cli, core; "
+                 "core.Tdata.list = lambda td: td.r.out('run \\u03a9'); "
+                 "cli.main(['list'])"], stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(p.stdout.strip(), b"run ?")
+
+
 class TestWebPassword(unittest.TestCase):
     def test_too_short(self):
         td, r = make()

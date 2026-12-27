@@ -6,8 +6,10 @@ behaviour we want, a suggested fix, and checks that show the fix works.
 Delete an item when its checks are in the test suite and pass; delete this
 file when it's empty.
 
-Items 1-4 are done: special remotes, removing users, where web copies may go,
-and the ssh setting. Their checks are in the test suites.
+Items 1-5 are done: special remotes, removing users, where web copies may go,
+the ssh setting, and UTF-8 in the client. Their checks are in the test suites.
+Still to do by hand on Windows for item 5: use a dataset below a folder like
+`José Á`, and log in on the web with a password that has an `é`.
 
 This repo is public: keep descriptions here to the required behaviour.
 
@@ -30,7 +32,6 @@ This repo is public: keep descriptions here to the required behaviour.
 
 | # | Item | Evidence so far | Status |
 |---|---|---|---|
-| 5 | Client uses UTF-8 everywhere | reproduced (simulated) | open |
 | 6 | Clash message is safe to paste | reproduced | open |
 | 7 | `synced/` branch: code and docs agree | reproduced | open |
 | 8 | A changed default branch is noticed | reproduced | open |
@@ -38,18 +39,6 @@ This repo is public: keep descriptions here to the required behaviour.
 | 10 | Uploaded web pages are isolated | not tested | open |
 
 ## Items
-
-### 5. Client uses UTF-8 everywhere
-
-**Want:** folder names, file names and web passwords with any characters
-work on Windows.
-
-**Fix:** `encoding="utf-8"` in both subprocess calls in `Runner`.
-
-**Checks:** client: with the locale encoding mocked as cp1252, `dataset_dir`
-finds a dataset below `José Á`; a name with `Ω` survives input and output;
-`web_password` sends `é` as UTF-8. By hand on Windows: log in on the web
-with such a password.
 
 ### 6. Clash message is safe to paste
 
