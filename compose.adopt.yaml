@@ -1,0 +1,12 @@
+# Lets adopt-dataset (docs/admin-guide.md) see a folder of existing
+# repositories, read-only, as /adopt in the container:
+#   ADOPT_FROM=/volume1/OLD docker compose -f compose.yaml -f compose.adopt.yaml up -d
+# Afterwards, 'docker compose up -d' takes it away again.
+#
+# No 'z' here, unlike in compose.yaml: that would change the SELinux labels
+# of the originals. Where SELinux is on (not on a DiskStation), the container
+# may therefore not be able to read them; see the admin guide.
+services:
+  gitolite:
+    volumes:
+      - ${ADOPT_FROM:?set ADOPT_FROM to the folder with the existing repositories}:/adopt:ro

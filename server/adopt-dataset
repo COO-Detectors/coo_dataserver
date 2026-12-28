@@ -1,0 +1,273 @@
+#!/bin/bash
+# Bring an existing bare git-annex repository into the server as a dataset.
+#
+#   adopt-dataset [--dry-run] --owner USER [--branch BRANCH] SOURCE.git NAME
+#
+#   --owner USER     gitolite user the dataset will belong to
+#   --branch BRANCH  its default branch (default: the one SOURCE's HEAD names,
+#                    then main, then master)
+#   --dry-run        only check SOURCE and NAME and say what would happen
+#
+# Run it as root in the server container; see "Bringing in existing
+# repositories" in docs/admin-guide.md.
+#
+# SOURCE is only ever read. It's copied to a holding folder, which neither
+# gitolite nor the web side sees. There the copy is compared with SOURCE byte
+# for byte and checked with 'git fsck' and 'git annex fsck'. Only if all is
+# well is it moved into place, in one step. Otherwise the copy is deleted and
+# the server is as it was.
+#
+# This is not a backup: the copy usually shares disk blocks with SOURCE.
+set -euo pipefail
+umask 022
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+# shellcheck source=/dev/null
+. "${COO_DATASERVER_ENV:-/etc/coo-dataserver.env}"
+: "${WWW_ROOT:?}" "${REPO_BASE:?}"
+GIT_HOME=$(dirname "$REPO_BASE")
+# git must not write to SOURCE, not even to refresh something
+export GIT_OPTIONAL_LOCKS=0
+
+say() { printf '%s\n' "$*"; }
+trap 'say "adopt-dataset: stopped by an unexpected error in line $LINENO" >&2' ERR
+die() { printf 'adopt-dataset: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '4,10s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+# The server's files belong to git. (Not root: only in the tests.)
+if [ "$(id -u)" = 0 ]; then
+    as_git() { runuser -u git -- env HOME="$GIT_HOME" "$@"; }
+    give_to_git() { chown -hR git:git "$@"; }
+else
+    as_git() { "$@"; }
+    give_to_git() { :; }
+fi
+
+owner= branch= dry_run=false args=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --owner) [ $# -ge 2 ] || usage; owner=$2; shift ;;
+        --branch) [ $# -ge 2 ] || usage; branch=$2; shift ;;
+        --dry-run) dry_run=true ;;
+        -*) usage ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+[ ${#args[@]} -eq 2 ] && [ -n "$owner" ] || usage
+src=${args[0]} name=${args[1]}
+
+# ---- is SOURCE something we can take over? ----
+
+src=$(cd "$src" 2>/dev/null && pwd -P) || die "there is no folder ${args[0]}"
+base=$(cd "$REPO_BASE" && pwd -P)
+case $src/ in "$base"/*) die "$src is already inside the server's repositories" ;; esac
+in_src() { git --git-dir="$src" "$@"; }
+
+[ "$(git config --file "$src/config" --bool core.bare 2>/dev/null)" = true ] &&
+    in_src rev-parse --git-dir >/dev/null 2>&1 ||
+    die "$src is not a bare git repository"
+uuid=$(git config --file "$src/config" annex.uuid 2>/dev/null) || uuid=
+[ -n "$uuid" ] && in_src rev-parse -q --verify refs/heads/git-annex >/dev/null ||
+    die "$src is not a git-annex repository"
+[ ! -s "$src/objects/info/alternates" ] ||
+    die "$src borrows objects from another repository (objects/info/alternates); run 'git repack -ad' in a copy of it and remove that file there first"
+link=$(find "$src" -path "$src/hooks" -prune -o -type l -print -quit)
+[ -z "$link" ] || die "$src contains a link, so it isn't complete by itself: $link"
+lock=$(find "$src" \( -path "$src/annex/objects" -o -path "$src/objects" \) -prune -o \
+    -type f -path "$src/*" \( -path "$src/refs/*.lock" -o -name index.lock \
+    -o -name HEAD.lock -o -name config.lock -o -name packed-refs.lock \) -print -quit)
+[ -z "$lock" ] || die "$src seems to be in use: $lock exists"
+
+# Settings in other files wouldn't be copied, or not be what was checked.
+if git config --file "$src/config" --get-regexp '^include(if)?\.' >/dev/null; then
+    die "$src/config includes other files; put those settings into it, in a copy of the repository"
+fi
+
+has_branch() { in_src rev-parse -q --verify "refs/heads/$1^{commit}" >/dev/null; }
+if [ -n "$branch" ]; then
+    has_branch "$branch" || die "$src has no branch '$branch'"
+else
+    for b in "$(in_src symbolic-ref -q --short HEAD || true)" main master; do
+        if [ -n "$b" ] && has_branch "$b"; then branch=$b; break; fi
+    done
+    [ -n "$branch" ] || die "can't tell which branch has the data; say --branch BRANCH, one of: $(
+        in_src for-each-ref --format='%(refname:short)' refs/heads | tr '\n' ' ')"
+fi
+
+# ---- can it have this name and owner? ----
+
+[[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$ &&
+   $name != *..* && $name/ != *.git/* ]] ||
+    die "invalid dataset name '$name' (letters, digits, . _ - + /; without .git)"
+[ "${name%%/*}" != gitolite-admin ] || die "that name is reserved"
+
+[[ $owner =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "invalid user name '$owner'"
+keys=$(as_git git --git-dir="$REPO_BASE/gitolite-admin.git" ls-tree -r \
+    --name-only HEAD keydir) || die "can't read the server's list of users"
+found=false
+while IFS= read -r k; do
+    k=${k##*/}; k=${k%.pub}
+    [ "${k%@*}" != "$owner" ] || found=true
+done <<< "$keys"
+$found || die "there is no user '$owner' (add their key first, with ukm)"
+
+creator_of() { tr -d '[:space:]' < "$1/gl-creator" 2>/dev/null || true; }
+# Files that aren't in a web copy (the same rule as in annex-checkout).
+has_loose_files() {
+    [ -n "$(find "$1" -mindepth 1 \
+        \( -type d -exec test -e '{}/.git' \; -prune \) -o \
+        \( ! -type d -print -quit \) )" ]
+}
+# (the same rule as in annex-checkout)
+is_web_copy() {
+    [ -d "$WWW_ROOT/$1/.git" ] &&
+        [ "$(git config --file "$WWW_ROOT/$1/.git/config" \
+            remote.origin.url 2>/dev/null)" = "$REPO_BASE/$1.git" ]
+}
+# NAME and everything above it: the same rules as for a new dataset (see
+# NewDataset.pm), and the places where annex-checkout wouldn't publish.
+path= rest=$name/ blocked=
+while [ -n "$rest" ]; do
+    path+=${path:+/}${rest%%/*}
+    rest=${rest#*/}
+    if [ -e "$REPO_BASE/$path.git" ]; then
+        [ "$path" != "$name" ] || die "there already is a dataset '$name'"
+        [ "$(creator_of "$REPO_BASE/$path.git")" = "$owner" ] ||
+            die "'$path' is a dataset that doesn't belong to '$owner'"
+    fi
+    [ ! -L "$WWW_ROOT/$path" ] || die "$WWW_ROOT/$path is a link"
+    if [ "$path" != "$name" ] && is_web_copy "$path"; then
+        blocked=        # what's above a web copy doesn't matter
+    elif [ -e "$WWW_ROOT/$path/.git" ]; then
+        blocked="$WWW_ROOT/$path is a git repository that isn't a dataset's web copy"
+    elif [ -e "$WWW_ROOT/$path" ] && has_loose_files "$WWW_ROOT/$path"; then
+        blocked="$WWW_ROOT/$path is a folder of plain data"
+    fi
+done
+[ -z "$blocked" ] || die "$blocked"
+while IFS= read -r repo; do
+    other=${repo#"$REPO_BASE"/}; other=${other%.git}
+    case $other in "$name"/*)
+        [ "$(creator_of "$repo")" = "$owner" ] ||
+            die "the dataset '$other' doesn't belong to '$owner'" ;;
+    esac
+    if [ "$(git config --file "$repo/config" annex.uuid 2>/dev/null)" = "$uuid" ]; then
+        die "'$other' on the server is already a copy of this repository (same git-annex UUID)"
+    fi
+done < <(find "$REPO_BASE" -type d -name '*.git' -prune)
+
+# ---- is there room for a copy? ----
+
+mkdir -p "$GIT_HOME/.adopt"
+stage=$(mktemp -d "$GIT_HOME/.adopt/copy.XXXXXX")
+cleanup() {
+    # git-annex makes its folders read-only
+    find "$stage" -type d ! -perm -u+w -exec chmod u+w {} +
+    rm -rf "$stage"
+    rmdir "$GIT_HOME/.adopt" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+size=$(du -s --block-size=1 "$src" | cut -f1)
+room=$(df --output=avail --block-size=1 "$stage" | tail -n 1 | tr -d ' ')
+human() { numfmt --to=si --suffix=B "$1"; }
+if cp --reflink=always "$src/config" "$stage/probe" 2>/dev/null; then
+    how="sharing disk blocks with the original (takes almost no space)"
+else
+    how="a full copy, which takes $(human "$size") more; $(human "$room") is free"
+    [ "$room" -gt $((size + size / 20)) ] ||
+        die "not enough space: this needs $how"
+fi
+rm -f "$stage/probe"
+
+say "source:  $src ($(human "$size"))"
+say "dataset: $name, belonging to $owner, default branch $branch"
+say "copy:    $how"
+hooks=()
+while IFS= read -r -d '' h; do hooks+=("${h##*/}"); done < <(
+    find "$src/hooks" -mindepth 1 ! -name '*.sample' -print0 2>/dev/null)
+[ ${#hooks[@]} -eq 0 ] ||
+    say "hooks:   not used on the server, kept in hooks-before-adoption/: ${hooks[*]}"
+if $dry_run; then
+    say "dry run: everything above is fine; nothing was changed"
+    exit 0
+fi
+
+# ---- copy and check ----
+
+say "copying..."
+copy=$stage/repo.git
+cp -a --reflink=auto "$src" "$copy" || die "copying failed; nothing was changed"
+
+say "comparing the copy with the original..."
+diff=$(rsync -rlnc --delete --itemize-changes "$src/" "$copy/") ||
+    die "comparing failed; nothing was changed"
+[ -z "$diff" ] || die "the copy differs from the original (is somebody using it?); nothing was changed:
+$(head -n 10 <<< "$diff")"
+
+if [ -d "$copy/hooks" ]; then
+    mv "$copy/hooks" "$copy/hooks-before-adoption"
+fi
+mkdir "$copy/hooks"
+# Rights and settings from another gitolite don't apply here.
+rm -f "$copy/gl-perms" "$copy/gl-conf"
+printf '%s\n' "$owner" > "$copy/gl-creator"
+# With this set, git would ignore the server's hooks, which check who may push.
+git config --file "$copy/config" --unset-all core.hooksPath || true
+# The web side reads the content as another user.
+chmod -R a+rX "$copy"
+give_to_git "$stage"
+# as_git must be able to reach it, and git won't work in others' folders
+in_copy() { (cd "$copy" && as_git "$@"); }
+in_copy git symbolic-ref HEAD "refs/heads/$branch"
+
+say "checking the history (git fsck)..."
+out=$(in_copy git fsck --full --no-dangling --no-progress 2>&1) ||
+    die "git fsck found problems; nothing was changed:
+$(tail -n 20 <<< "$out")"
+
+say "checking every file's content (git annex fsck; this reads everything)..."
+count() { [ ! -d "$1" ] || find "$1" -type f ! -name '*.lck' | wc -l; }
+content() { count "$copy/annex/objects"; }
+bad() { count "$copy/annex/bad"; }
+before=$(content) bad_before=$(bad)
+# It also fails for content that was never here, e.g. old versions, which is
+# no reason to stop. What it does with damaged content is move it to
+# annex/bad, so look at that.
+rc=0
+out=$(in_copy git annex fsck --quiet --numcopies=1 --mincopies=1 2>&1) || rc=$?
+if [ "$(bad)" != "$bad_before" ] || [ "$(content)" != "$before" ]; then
+    die "git annex fsck found damaged content; nothing was changed:
+$(tail -n 20 <<< "$out")"
+fi
+[ "$rc" -eq 0 ] || say "note: git annex fsck reported (no damaged content):
+$(tail -n 20 <<< "$out" | sed 's/^/  /')"
+missing=$(in_copy git annex find --branch="$branch" --not --in=here) ||
+    die "can't list the files; nothing was changed"
+[ -z "$missing" ] || say "note: the original doesn't have the content of $(
+    wc -l <<< "$missing") file(s), so the server won't either, e.g. $(
+    head -n 1 <<< "$missing")"
+
+# ---- hand it to the server ----
+
+dest=$REPO_BASE/$name.git
+as_git mkdir -p "$(dirname "$dest")"
+[ ! -e "$dest" ] || die "somebody created '$name' in the meantime; nothing was changed"
+mv -T "$copy" "$dest"
+say "in place; installing the server's hooks..."
+again="the dataset is in place, but isn't ready: run 'gitolite setup' as git, or restart the server"
+as_git gitolite setup || die "$again"
+for h in update post-receive; do
+    [ -x "$dest/hooks/$h" ] || die "hook '$h' is missing: $again"
+done
+say "making the web copy..."
+out=$(as_git "$HERE/annex-checkout" run "$name" 2>&1) || out+=" ERROR"
+sed 's/^/  /' <<< "$out"
+[[ $out != *ERROR* ]] ||
+    say "note: the web copy isn't complete (see above); the server will try again"
+
+say "done: $src is now the dataset '$name' (${before:-0} file contents checked)"
+say "The original is unchanged. Make it read-only and stop using it: git-annex"
+say "can't tell it from the copy (both have UUID $uuid)."

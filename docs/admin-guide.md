@@ -273,40 +273,75 @@ don't copy in folders from people you don't trust without checking for links.
 
 ## Bringing in existing repositories
 
-Existing **bare** git-annex repositories can be handed to the server as
-they are, following gitolite's
-[documented procedure](https://gitolite.com/gitolite/basic-admin.html)
-(appendix 1) plus one step for wild repos. Their history, git-annex
-records and content are kept; nothing is copied over the network.
+Existing **bare** git-annex repositories become datasets with
+`adopt-dataset`, which runs in the server container. Their history,
+git-annex records and content are kept; nothing is copied over the network.
+It works on a copy and only ever reads the original. If a check fails, it
+deletes the copy and the server stays as it was.
 
-<!-- TODO: not yet tried on the DiskStation. A helper script
-     ('adopt-dataset') that does and checks these steps is planned. -->
+<!-- TODO: not yet tried on the DiskStation. -->
 
-For each repo, with the server stopped (or nobody using it):
+**Make a backup on another machine or disk first**, and restore something
+from it to see that it works. `adopt-dataset` isn't a backup: its copy is on
+the same disks as the original, and usually shares disk blocks with it.
 
-1. **Name.** The folder name minus `.git` becomes the dataset name: letters,
-   digits, `_`, `.`, `-`, `+`, starting with a letter or digit.
-2. **Put it in place** as `data/git/repositories/NAME.git`. On the
-   DiskStation, a copy between shared folders is a real copy, but on the
-   same volume a reflink copy is instant and takes no extra space:
+1. **Let the container see the originals**, read-only. Put
+   [compose.adopt.yaml](../compose.adopt.yaml) next to `compose.yaml`, then
+   (this restarts the server):
    ```bash
-   cp -a --reflink=always /volume1/OLD/NAME.git /volume1/docker/coo_dataserver/data/git/repositories/
+   ADOPT_FROM=/volume1/OLD docker compose -f compose.yaml -f compose.adopt.yaml up -d
    ```
-3. **Owner.** Record who owns it (a gitolite user name):
+   The folder is `/adopt` in the container.
+2. **Make sure nobody uses the original** from here on. Changes made to it
+   after the copy don't reach the server.
+3. **Check** what would happen. This changes nothing, but doesn't check the
+   files' content yet:
    ```bash
-   echo admin > data/git/repositories/NAME.git/gl-creator
+   docker compose exec gitolite adopt-dataset --dry-run --owner alice /adopt/run1.git run1
    ```
-4. **Default branch.** Make sure HEAD names the branch that has the data
-   (`git --git-dir=NAME.git symbolic-ref HEAD` shows it):
-   ```bash
-   git --git-dir=data/git/repositories/NAME.git symbolic-ref HEAD refs/heads/main
-   ```
-   `tdata` copes if it's wrong, but plain `git clone` gives an empty folder.
-5. **Ownership.** Give the files to the server's `git` user (`GIT_UID`,
-   default 1000): `chown -R 1000:1000 data/git/repositories/NAME.git`.
-6. **Start (or restart) the server.** `gitolite setup` runs at every start:
-   it installs gitolite's and our hooks into every repo (replacing any
-   existing `update` and `post-receive` hooks) and builds the web copies.
+   `alice` is the gitolite user who will own the dataset (they need a key on
+   the server), and the last word is the dataset's name. `--branch BRANCH`
+   sets the default branch if the original's isn't the right one.
+4. **Do it:** the same command without `--dry-run`. It reads everything
+   several times, so big datasets take a while.
+5. **Try the dataset:** `tdata checkout`, and the web side.
+6. **Make the original read-only and stop using it.** It has the same
+   git-annex ID as the dataset, so git-annex can't tell the two apart, and
+   its records go wrong if both are used. Delete it only when the server's
+   `data/git` is backed up elsewhere.
+7. When all are done, take the folder away again: `docker compose up -d`.
+
+Start with one small, unimportant dataset.
+
+What it checks: the name and owner (the same rules as for new datasets),
+that the original is complete by itself and not already on the server, free
+space, that the copy is identical, the history (`git fsck`) and every file's
+content (`git annex fsck`).
+
+What it says:
+
+- **`copy:`** either the copy shares disk blocks with the original, or it's a
+  full copy and takes that much space. Sharing needs btrfs or XFS with both
+  on the same volume. On some systems it doesn't work through the `/adopt`
+  mount; then make the copy on the host, and give that to `adopt-dataset`
+  without `compose.adopt.yaml`:
+  ```bash
+  mkdir -p data/incoming
+  cp -a --reflink=always /volume1/OLD/run1.git data/incoming/
+  docker compose exec gitolite adopt-dataset --owner alice /data/incoming/run1.git run1
+  ```
+  It then compares with your copy, not with the original. Delete
+  `data/incoming/run1.git` afterwards. This is also the way if SELinux stops
+  the container from reading `/adopt`.
+- **`the original doesn't have the content of N file(s)`:** a note. Those files
+  weren't complete before either; look for them in other copies.
+- **`damaged content`:** the named files don't match their checksums. Repair
+  the original from another copy first.
+- **`hooks:`** the original's own hooks aren't used. They're kept in the
+  dataset's `hooks-before-adoption/`.
+
+If it's killed, a leftover copy may stay in `data/git/.adopt/`; delete that
+folder when no `adopt-dataset` is running.
 
 Afterwards it behaves like any other dataset. One difference: it lacks the
 `.gitattributes` that `tdata create` writes. Without `* -text` in it,

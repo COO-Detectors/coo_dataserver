@@ -1246,6 +1246,82 @@ class ServerTest(unittest.TestCase):
 
     # ---- GUI (needs Xvfb and Tkinter) ----
 
+    def test_17d_adopt_dataset(self):
+        """An existing bare repository becomes a dataset; the original stays
+        as it was, and a damaged one is refused."""
+        alice = S.users["alice"]
+        incoming = S.tmp / "data" / "incoming"
+        incoming.mkdir()
+        old = incoming / "old.git"
+        work = alice.path("old-work")
+        alice.git("init", "-q", "--bare", "-b", "main", str(old))
+        alice.git("annex", "init", "old server", cwd=old)
+        alice.git("clone", "-q", str(old), str(work))
+        alice.git("symbolic-ref", "HEAD", "refs/heads/main", cwd=work)
+        alice.git("annex", "init", "old laptop", cwd=work)
+        (work / "data.bin").write_bytes(os.urandom(150_000))
+        alice.git("annex", "add", "data.bin", cwd=work)
+        alice.git("commit", "-qm", "old data", cwd=work)
+        # the push first: 'copy' adds to the git-annex branch over there
+        alice.git("push", "-q", "origin", "main", "git-annex", cwd=work)
+        alice.git("annex", "copy", "--to", "origin", cwd=work)
+        content = [p for p in (old / "annex/objects").rglob("*")
+                   if p.is_file() and p.stat().st_size == 150_000]
+        self.assertEqual(len(content), 1)
+
+        # the same with one changed byte
+        bad = incoming / "bad.git"
+        run(["cp", "-a", str(old), str(bad)])
+        f = bad / content[0].relative_to(old)
+        f.chmod(0o644)
+        data = bytearray(f.read_bytes())
+        data[1000] ^= 1
+        f.write_bytes(data)
+
+        def files(top):
+            return {str(p.relative_to(top)): sha(p)
+                    for p in top.rglob("*") if p.is_file()}
+
+        def adopt(*args, check=True):
+            return run(["podman", "exec", S.container(), "adopt-dataset",
+                        *args], check=check)
+
+        before = files(old), files(bad)
+        p = adopt("--owner", "alice", "/data/incoming/bad.git", "adopted",
+                  check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("damaged content", p.stdout)
+        out = adopt("--dry-run", "--owner", "alice", "/data/incoming/old.git",
+                    "adopted").stdout
+        self.assertIn("nothing was changed", out)
+        for path in ("repositories/adopted.git", ".adopt"):
+            self.assertNotEqual(S.exec("test", "-e", f"/data/git/{path}",
+                                       check=False).returncode, 0, path)
+
+        out = adopt("--owner", "alice", "/data/incoming/old.git",
+                    "adopted").stdout
+        self.assertIn("done:", out)
+        self.assertEqual(before, (files(old), files(bad)))
+        self.assertEqual(S.exec(
+            "find", "/data/git/repositories/adopted.git", "!", "-user", "git"
+        ).stdout, "")
+        want = (work / "data.bin").read_bytes()
+        wait_for(lambda: S.web("/adopted/data.bin")[1] == want, 30,
+                 "the web copy")
+
+        # from here on it's a dataset like any other
+        alice.tdata("checkout", "adopted", "adopted")
+        d = alice.path("adopted")
+        self.assertEqual(sha(d / "data.bin"), sha(work / "data.bin"))
+        (d / "more.txt").write_text("more\n")
+        alice.tdata("-C", "adopted", "update", "-m", "more")
+        wait_for(lambda: S.web("/adopted/more.txt")[1] == b"more\n", 60,
+                 "the update to reach the web copy")
+        p = alice.git("push", "--force", "origin", "HEAD~1:main", cwd=d,
+                      check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("DENIED", p.stdout)
+
     def test_18_gui_greys_buttons(self):
         if not shutil.which("Xvfb"):
             self.skipTest("Xvfb is not installed")
