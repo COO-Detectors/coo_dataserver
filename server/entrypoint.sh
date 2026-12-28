@@ -223,8 +223,11 @@ if [ "$interval" -gt 0 ]; then
     log "checking all repos for missed changes every ${interval}s"
     (
         while sleep "$interval"; do
-            as_git /usr/local/bin/annex-checkout all \
-                >> "$GIT_HOME/.annex-checkout/log" 2>&1 || true
+            # The git user's shell opens the log: if it was deleted, one made
+            # by root would stop the hooks, which write to it too.
+            as_git sh -c 'mkdir -p "$HOME/.annex-checkout" &&
+                exec /usr/local/bin/annex-checkout all \
+                    >> "$HOME/.annex-checkout/log" 2>&1' || true
         done
     ) &
 fi

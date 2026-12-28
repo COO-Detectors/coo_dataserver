@@ -54,6 +54,19 @@ ATTR_SELF = ".gitattributes annex.largefiles=nothing"
 ANNEX_INIT = ("init", "-q", "--no-autoenable")
 
 
+# Names that mean just themselves between double quotes in sh, cmd and
+# PowerShell, and to git. Others don't go in commands we tell people to paste:
+# file names come from anybody who can write to the dataset.
+SAFE_NAME = re.compile(r"[\w./][\w ./,+=@()-]*")
+
+
+def printable(name):
+    """A file name to show, without characters that act on the terminal."""
+    return "".join(c if c.isprintable() else
+                   c.encode("unicode_escape", "surrogatepass").decode()
+                   for c in name)
+
+
 class TdataError(Exception):
     pass
 
@@ -447,7 +460,7 @@ class Tdata:
             self.r.out("note: a big file changed on both sides; every version "
                        "was kept, under these names:")
             for name in kept:
-                self.r.out("  " + name)
+                self.r.out("  " + printable(name))
 
     def _clashes(self, d, ours, theirs):
         """Files changed differently in two commits since they parted, from
@@ -493,20 +506,34 @@ class Tdata:
 
     @staticmethod
     def _clash_message(d, main, files):
-        return "\n".join(
-            ["these files changed both here and on the server:"]
-            + [f"  {name}" + ("" if there else "   (deleted on the server)")
-               for name, there in sorted(files.items())]
-            + ["Your version is still here; nothing was sent. To combine the "
-               "two, copy your version of these files to somewhere outside "
-               f"the dataset, then run in {d}:"]
-            # Only the command on each line: people paste them.
-            + [f'  git checkout {main} -- "{name}"' if there else
-               f'  git rm -q -- "{name}"'
-               for name, there in sorted(files.items())]
-            + ["  tdata update",
-               "Now you have the server's version. Make your changes to it "
-               "and run 'tdata update' again"])
+        files = sorted(files.items())
+        easy = [x for x in files if SAFE_NAME.fullmatch(x[0])]
+        if not SAFE_NAME.fullmatch(main):
+            main, easy = "origin/BRANCH", []
+        hard = [x for x in files if x not in easy]
+
+        def command(name, there):
+            return (f"  git checkout {main} -- {name}" if there else
+                    f"  git rm -q -- {name}")
+
+        lines = ["these files changed both here and on the server:"]
+        lines += [f"  {printable(name)}"
+                  + ("" if there else "   (deleted on the server)")
+                  for name, there in files]
+        lines.append(
+            "Your version is still here; nothing was sent. To combine the "
+            "two, copy your version of these files to somewhere outside "
+            f"the dataset, then run in {d}:")
+        # Only the command on each line: people paste them.
+        lines += [command(f'"{name}"', there) for name, there in easy]
+        if hard:
+            lines.append("(for each file with unusual characters in its name, "
+                         "with that name, quoted for your shell, as FILE:)")
+            lines += dict.fromkeys(command("FILE", x[1]) for x in hard)
+        return "\n".join(lines + [
+            "  tdata update",
+            "Now you have the server's version. Make your changes to it "
+            "and run 'tdata update' again"])
 
     def _merge_with(self, d, *command):
         """Run a git-annex command that merges.

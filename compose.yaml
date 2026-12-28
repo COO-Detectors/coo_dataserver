@@ -7,7 +7,7 @@
 #   docker compose -f compose.yaml -f compose.build.yaml up -d --build
 #
 # Two ways to serve the web side over HTTPS:
-#  - behind an existing reverse proxy (default; e.g. Synology DSM): rclone
+#  - behind an existing reverse proxy (default; e.g. Synology DSM): 'web'
 #    listens on 127.0.0.1:WEB_PORT and the proxy does HTTPS;
 #  - with the bundled Caddy (--profile caddy): Caddy gets Let's Encrypt
 #    certificates itself, which needs ports 80/443 reachable from outside.
@@ -36,9 +36,8 @@ services:
       - "${SSH_PORT:-2222}:22"
     restart: unless-stopped
 
-  # Read-only WebDAV + browser listing of data/www, plain HTTP. Published
-  # on 127.0.0.1 only, for a reverse proxy on the same host that adds
-  # HTTPS (never expose it directly: logins would travel unencrypted).
+  # Read-only WebDAV + browser listing of data/www, plain HTTP. Not
+  # published: only reached through 'web' below.
   # Logins come from data/auth/htpasswd, which users fill with
   # 'ssh git@HOST htpasswd' (or 'tdata web-password').
   webdav:
@@ -58,10 +57,22 @@ services:
     volumes:
       - ./data/www:/srv/www:ro,z
       - ./data/auth:/auth:ro,z
+    depends_on:
+      - gitolite
+    restart: unless-stopped
+
+  # In front of rclone: adds the headers that keep web pages in datasets away
+  # from other services on this host (see server/Caddyfile.web). Published on
+  # 127.0.0.1 only, for a reverse proxy on the same host that adds HTTPS
+  # (never expose it directly: logins would travel unencrypted).
+  web:
+    image: docker.io/library/caddy:2-alpine
+    volumes:
+      - ./server/Caddyfile.web:/etc/caddy/Caddyfile:ro,z
     ports:
       - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:8080"
     depends_on:
-      - gitolite
+      - webdav
     restart: unless-stopped
 
   # Optional HTTPS front with automatic Let's Encrypt certificates:
@@ -78,5 +89,5 @@ services:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
     depends_on:
-      - webdav
+      - web
     restart: unless-stopped

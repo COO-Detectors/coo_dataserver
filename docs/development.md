@@ -18,9 +18,9 @@ tests, CI and releases, and what's been tested. How it works inside is in
 | Path | What |
 |---|---|
 | `Containerfile` | server image (fedora-minimal + gitolite3 + git-annex + sshd) |
-| `compose.yaml` | the services: gitolite, rclone (webdav), optional Caddy |
+| `compose.yaml` | the services: gitolite, rclone (webdav), web (headers), optional Caddy for HTTPS |
 | `compose.build.yaml` | override: build the server image from this checkout instead of pulling it |
-| `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout` and its helper scripts, `Caddyfile` |
+| `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout` and its helper scripts, `Caddyfile` (HTTPS), `Caddyfile.web` (headers) |
 | `gitolite/` | `gitolite.rc`, initial `gitolite.conf` and `roles.conf`; `local/` = gitolite `LOCAL_CODE` (commands, hooks, triggers); `patches/` = our changes to gitolite's own commands |
 | `client/` | the `coo-tdata` Python package: `src/tdata/{core,cli,gui}.py`, unit tests in `client/tests/` |
 | `tests/test_server.py` | integration test: real image, real compose file, two layers of users |
@@ -222,8 +222,11 @@ podman with SELinux on, git-annex 10.20261208 on the client):
   everything in;
 - web side: 401 without a login; `tdata web-password` stores bcrypt;
   listings and downloads work; `.git*` hidden; writes refused; HSTS (Caddy);
-  rclone's own port bound to 127.0.0.1 only; new files visible within
+  the plain HTTP port bound to 127.0.0.1 only; new files visible within
   seconds, including after a bare `git annex copy --to` with no push;
+- web pages get the isolating headers, on the port for a reverse proxy and
+  through Caddy; PDFs don't; rclone isn't reachable around the `web` service;
+- a deleted worker log is made again and belongs to `git`;
 - the web-copy worker leaves alone plain folders that contain a git
   repository or share a name with an unshared dataset, and nested datasets;
 - links in a dataset can't expose the web password file, system files or

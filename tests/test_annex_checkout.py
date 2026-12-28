@@ -272,6 +272,55 @@ class WebCopyTest(unittest.TestCase):
                                  r"^init .*--no-autoenable.*\n$")
                 calls.unlink()
 
+    # ---- which branch is published ----
+
+    def branches(self, **commits):
+        """A dataset whose branches (NAME, or synced_NAME) each end in a
+        commit of their own on top of another one: NAME=(PARENT, TEXT)."""
+        work = self.tmp / "work"
+        self.git("init", "-q", work)
+        self.git("-C", work, "commit", "-q", "--allow-empty", "-m", "start")
+        self.git("-C", work, "tag", "at_start")
+        bare = self.repos / "run1.git"
+        self.git("init", "-q", "--bare", bare)
+        for branch, (parent, text) in commits.items():
+            self.git("-C", work, "checkout", "-q", "--detach",
+                     f"at_{parent}")
+            (work / "a.txt").write_text(text)
+            self.git("-C", work, "add", "-A")
+            self.git("-C", work, "commit", "-qm", branch)
+            self.git("-C", work, "tag", f"at_{branch}")
+            self.git("-C", work, "push", "-q", bare,
+                     f"HEAD:refs/heads/{branch.replace('_', '/')}")
+
+    def published(self):
+        self.assertNotIn("ERROR", self.worker("all"))
+        return (self.www / "run1/a.txt").read_text()
+
+    def test_synced_branch_ahead(self):
+        self.branches(main=("start", "old"), synced_main=("main", "new"))
+        self.assertEqual(self.published(), "new")
+
+    def test_synced_branch_behind(self):
+        self.branches(synced_main=("start", "old"), main=("synced_main", "new"))
+        self.assertEqual(self.published(), "new")
+
+    def test_synced_branch_diverged(self):
+        self.branches(main=("start", "main"), synced_main=("start", "other"))
+        self.assertEqual(self.published(), "main")
+
+    def test_synced_branch_alone(self):
+        self.branches(synced_main=("start", "only"))
+        self.assertEqual(self.published(), "only")
+
+    def test_changed_default_branch(self):
+        self.branches(main=("start", "main"), other=("start", "other"))
+        self.assertEqual(self.published(), "main")
+        self.git("--git-dir", self.repos / "run1.git", "symbolic-ref", "HEAD",
+                 "refs/heads/other")
+        self.assertEqual(self.published(), "other")
+        self.assertEqual(self.worker("all"), "")        # nothing left to do
+
     # ---- a web copy stays in its own folder ----
 
     def test_not_published_through_a_link(self):

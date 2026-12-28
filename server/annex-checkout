@@ -14,7 +14,7 @@
 # while a refresh runs are coalesced into one more pass.
 #
 # 'all' is cheap when nothing changed: it compares a fingerprint of each
-# bare repo (refs, httpshare config, git-annex journal) with the one saved
+# bare repo (HEAD, refs, httpshare config, git-annex journal) with the one saved
 # at the last refresh. Content uploaded with a bare 'git annex copy --to'
 # changes the git-annex branch or journal, so the periodic 'all' picks it
 # up even when no hook fired.
@@ -63,8 +63,9 @@ enabled() {
 fingerprint() {
     {
         # Raise this when web copies made by older versions need a refresh.
-        echo "version=2"
+        echo "version=3"
         echo "share-default=$SHARE_DEFAULT"
+        git --git-dir="$1" symbolic-ref HEAD 2>/dev/null
         git --git-dir="$1" for-each-ref --format='%(objectname) %(refname)'
         git --git-dir="$1" config --get-regexp '^httpshare\.' 2>/dev/null
         find "$1"/annex/journal* -type f -printf '%P %s %T@\n' 2>/dev/null | sort
@@ -158,17 +159,25 @@ remove_checkout() {
 
 # Print the remote-tracking ref to check out, or fail if none exists yet.
 pick_ref() {
-    local bare=$1 c cands=()
+    local bare=$1 c main synced cands=()
     c=$(git --git-dir="$bare" config httpshare.branch 2>/dev/null) && cands+=("$c")
     c=$(git --git-dir="$bare" symbolic-ref --short HEAD 2>/dev/null) && cands+=("$c")
     cands+=(main master)
     for c in "${cands[@]}"; do
+        main=refs/remotes/origin/$c
+        synced=refs/remotes/origin/synced/$c
+        git rev-parse -q --verify "$main^{commit}" >/dev/null || main=
+        git rev-parse -q --verify "$synced^{commit}" >/dev/null || synced=
         # 'git annex sync' may leave the newest state only on synced/<branch>.
-        for r in "refs/remotes/origin/$c" "refs/remotes/origin/synced/$c"; do
-            if git rev-parse -q --verify "$r^{commit}" >/dev/null; then
-                printf '%s\n' "$r"; return 0
-            fi
-        done
+        # Use that if it has everything <branch> has; if the two differ,
+        # somebody still has to merge them, and <branch> counts.
+        if [ -n "$main" ] && [ -n "$synced" ] &&
+           ! git merge-base --is-ancestor "$main" "$synced"; then
+            synced=
+        fi
+        if [ -n "$synced$main" ]; then
+            printf '%s\n' "${synced:-$main}"; return 0
+        fi
     done
     return 1
 }

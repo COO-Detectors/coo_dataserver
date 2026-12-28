@@ -6,10 +6,10 @@ ssh-keygen on this machine; skipped otherwise. From the repo root:
     python3 -m unittest discover -s tests -v
 
 It builds the image as localhost/coo-dataserver:test, copies compose.yaml
-into a temporary folder, starts all three services on free ports with
+into a temporary folder, starts all its services on free ports with
 throwaway keys, runs the checks in order, then removes everything. The
 web side is checked both through the bundled Caddy (--profile caddy) and
-directly on rclone's localhost port, as a reverse proxy would reach it.
+directly on the localhost port, as a reverse proxy would reach it.
 
 Settings (environment):
     COO_TEST_SKIP_BUILD=1   use the existing localhost/coo-dataserver:test
@@ -168,7 +168,8 @@ class Server:
         assert n == 1, "compose.yaml: server image line not found"
         (self.tmp / "compose.yaml").write_text(text)
         (self.tmp / "server").mkdir()
-        shutil.copy(REPO / "server" / "Caddyfile", self.tmp / "server")
+        for f in ("Caddyfile", "Caddyfile.web"):
+            shutil.copy(REPO / "server" / f, self.tmp / "server")
         for d in ("www", "auth", "caddy"):
             (self.tmp / "data" / d).mkdir(parents=True)
 
@@ -265,7 +266,7 @@ class Server:
 
     def web(self, path, auth=(None, None), method="GET", direct=False):
         """(status, body bytes, headers) for an HTTPS request to Caddy, or
-        with direct=True a plain HTTP one to rclone's localhost port."""
+        with direct=True a plain HTTP one to the localhost port."""
         if auth == (None, None):
             auth = ("alice", WEB_PASSWORD)
         base = (f"http://127.0.0.1:{self.web_port}" if direct
@@ -422,6 +423,17 @@ class FirstStartTest(unittest.TestCase):
         self.assertTrue(line().startswith("admin:$2y$"))
         self.assertNotEqual(line(), before)
         self.assertRegex(self.ssh("roles").stdout, r"uploaders\s+admin carol")
+
+    def test_deleted_worker_log(self):
+        """The timer makes a new one, which the hooks can write to."""
+        self.start(RESYNC_INTERVAL="2")
+        log = "/data/git/.annex-checkout/log"
+        run(["podman", "exec", self.name, "rm", "-f", log])
+
+        def owner():
+            return run(["podman", "exec", self.name, "stat", "-c", "%U",
+                        log]).stdout.strip()
+        self.assertEqual(wait_for(owner, 30, "a new log"), "git")
 
 
 class ServerTest(unittest.TestCase):
@@ -975,15 +987,38 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(got, data)
 
     def test_16b_reverse_proxy_port(self):
-        """rclone's own port, for a reverse proxy on the same host: same
+        """The plain HTTP port, for a reverse proxy on the same host: same
         logins and content, published on 127.0.0.1 only."""
         self.assertEqual(S.web("/", auth=None, direct=True)[0], 401)
         status, body, _ = S.web("/run7/big.bin", direct=True)
         self.assertEqual(status, 200)
         self.assertEqual(body, S.users["alice"].path("run7", "big.bin").read_bytes())
-        ports = run(["podman", "port", S.container("webdav")]).stdout
+        ports = run(["podman", "port", S.container("web")]).stdout
         self.assertIn(f"127.0.0.1:{S.web_port}", ports)
         self.assertNotIn("0.0.0.0", ports)
+        # rclone itself can't be reached around it
+        self.assertEqual(run(["podman", "port", S.container("webdav")]
+                             ).stdout.strip(), "")
+
+    def test_16h_web_pages_are_isolated(self):
+        S.exec("sh", "-c", "mkdir -p /data/www/pages && cd /data/www/pages && "
+                           "echo '<p>hi</p>' > report.html && echo x > a.pdf")
+        wait_for(lambda: S.web("/pages/report.html")[0] == 200, 40,
+                 "the page on the web")
+        # through a reverse proxy such as DSM's (direct), and through Caddy
+        for path, direct in (("/pages/report.html", True), ("/pages/", True),
+                             ("/pages/report.html", False)):
+            status, _, headers = S.web(path, direct=direct)
+            self.assertEqual(status, 200)
+            policy = headers.get("Content-Security-Policy", "")
+            self.assertTrue(policy.startswith("sandbox "), policy)
+            self.assertNotIn("allow-same-origin", policy)
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        # browsers don't show PDFs with it, and those can't do any harm
+        _, _, headers = S.web("/pages/a.pdf", direct=True)
+        self.assertNotIn("Content-Security-Policy", headers)
+        self.assertIn("application/pdf", headers.get("Content-Type", ""))
+        S.exec("rm", "-r", "/data/www/pages")
 
     # ---- HTTP-only folders ----
 

@@ -22,7 +22,7 @@ and datasets.
   then share disk blocks with the datasets (reflinks) instead of taking the
   space twice. On other filesystems expect hard links or full copies.
 - Two ports reachable by users: **ssh** (default 2222) and **HTTPS** (any
-  port, e.g. 4443). The rclone web port (8080) stays on the host.
+  port, e.g. 4443). The plain HTTP port (8080) stays on the host.
 - An **HTTPS certificate** for the server's public name, provided by a
   reverse proxy on the host, or by the bundled Caddy (see [HTTPS](#https)).
 - The **admin's ssh public key** for the first start.
@@ -56,9 +56,9 @@ Then, from your own computer:
 ssh -p 2222 git@data.example.org info    # greets you as 'admin'
 ```
 
-Only `compose.yaml` and `.env` are needed on the server (plus
-`server/Caddyfile` if you use Caddy). The server image comes from the
-release file; rclone (and Caddy) are pulled from Docker Hub. `ADMIN_KEY` is
+Only `compose.yaml`, `server/Caddyfile.web` and `.env` are needed on the server
+(plus `server/Caddyfile` if you use the bundled Caddy for HTTPS). The server image comes from the
+release file; rclone and Caddy are pulled from Docker Hub. `ADMIN_KEY` is
 only read on the first
 start (when `data/git` is empty); later changes go through `ukm`. If the
 first start is interrupted or stops with an error, fix the cause and start
@@ -78,7 +78,7 @@ Put these in `.env` next to `compose.yaml` (or in the environment):
 | `ADMIN_NAME` | `admin` | gitolite name for that key (lowercase letters, digits, `.`, `-`) |
 | `WEB_URL` | `https://DOMAIN` | public web address, with the port if not 443; shown in messages |
 | `SSH_PORT` | `2222` | published ssh port |
-| `WEB_BIND` / `WEB_PORT` | `127.0.0.1` / `8080` | where rclone's plain-HTTP port is published, for a reverse proxy on the same host. Never publish it beyond the host |
+| `WEB_BIND` / `WEB_PORT` | `127.0.0.1` / `8080` | where the plain HTTP port is published, for a reverse proxy on the same host. Never publish it beyond the host |
 | `GIT_UID` / `GIT_GID` | `1000` | owner of the files in `data/`, to match a host user. Can be changed later: the next start changes the owner of everything, which takes a while with many files |
 | `SHARE_DEFAULT` | `true` | publish datasets on the web side unless a dataset is set otherwise |
 | `UNTRUST_NEW_COPIES` | `true` | mark copies the server hasn't been told to trust as untrusted, so only the server and deliberate full copies count (see the admin guide's "Copies and trust") |
@@ -97,6 +97,19 @@ uses).** Proxy `https://NAME:PORT/` to `http://127.0.0.1:8080/`. rclone
 checks the logins, so the proxy only needs to pass the `Authorization`
 header and WebDAV's request methods through (most do by default). Turn on
 HSTS in the proxy if it can.
+
+**Web pages in datasets.** Datasets can hold web pages with scripts, written by
+any uploader. The `web` service adds two headers to every reply (one of them
+not for PDFs), which make browsers keep such pages away from other services
+under the same host name, such as DSM. Your proxy must pass them on, as
+proxies normally do. Check it with your web login, through the public address:
+
+```bash
+curl -sI -u USER https://data.example.org:4443/ | grep -i -e content-security -e nosniff
+```
+
+It should print `Content-Security-Policy: sandbox ...` and
+`X-Content-Type-Options: nosniff`.
 
 **The bundled Caddy.** Caddy gets a Let's Encrypt certificate itself:
 
@@ -152,8 +165,8 @@ volumes are btrfs, so web copies share disk blocks with the datasets.
    `coo-nas.caltech.edu`. DSM's own Let's Encrypt option needs port 80
    open to the internet; otherwise import a certificate.
 2. **Project folder.** In a shared folder, e.g.
-   `/volume1/docker/coo_dataserver`, put `compose.yaml` from this repo,
-   create `data/www` and `data/auth`, and add `.env`:
+   `/volume1/docker/coo_dataserver`, put `compose.yaml` and
+   `server/Caddyfile.web` (in a folder `server`) from this repo, create `data/www` and `data/auth`, and add `.env`:
    ```
    ADMIN_KEY=ssh-ed25519 AAAA... you@laptop
    WEB_URL=https://coo-nas.caltech.edu:4443
@@ -170,7 +183,7 @@ volumes are btrfs, so web copies share disk blocks with the datasets.
    choose it. (Or over ssh: `sudo docker load -i FILE`.)
 4. **Start it.** Container Manager > Project > Create: choose that folder
    and the existing `compose.yaml`. It uses the loaded server image, pulls
-   rclone from Docker Hub, and starts them. (Or over ssh: `sudo docker
+   rclone and Caddy from Docker Hub, and starts them. (Or over ssh: `sudo docker
    compose up -d` in that folder.)
 5. **Reverse proxy.** Control Panel > Login Portal > Advanced > Reverse
    Proxy > Create:
@@ -182,7 +195,8 @@ volumes are btrfs, so web copies share disk blocks with the datasets.
    outside, and nothing else from this project.
 7. **Check:** `ssh -p 2222 git@coo-nas.caltech.edu info` from your
    computer, then set your web password (`tdata web-password`) and open
-   `https://coo-nas.caltech.edu:4443/`.
+   `https://coo-nas.caltech.edu:4443/`. Also check the headers, with the
+   `curl` command [above](#https).
 
 Users then run `tdata config server ssh://git@coo-nas.caltech.edu:2222`
 (see the [user guide](user-guide.md)).
@@ -196,8 +210,8 @@ New versions are on the
 2. Load the new release's image file ([as above](#getting-the-server-image)).
 3. Change `IMAGE_TAG` in `.env` to the new version.
 4. `docker compose up -d` (DiskStation: Project > Action > Build, or the
-   same command over ssh). Also use the new release's `compose.yaml` if it
-   changed.
+   same command over ssh). Also use the new release's `compose.yaml` and
+   `server/Caddyfile.web` if they changed.
 5. Check the version in the first log line: `docker compose logs gitolite`.
 
 Each start re-runs `gitolite setup` and checks all web copies, so the first
