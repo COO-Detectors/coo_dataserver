@@ -1,0 +1,23 @@
+# The 'web' service: plain HTTP in front of rclone, to add headers that rclone
+# can't send. Every way in goes through it: a reverse proxy on the host, such
+# as DSM's (which can't add them either), or the 'caddy' service. HTTPS is
+# their job.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:8080 {
+	# Logins are checked by rclone (htpasswd), so this just passes the
+	# Authorization header through.
+	reverse_proxy webdav:8080
+
+	# Datasets may hold web pages, written by any uploader. "sandbox" makes
+	# browsers treat them as a site of their own: their scripts still run
+	# (e.g. interactive plots), but not as this host, which may have other
+	# services with logins. Not for PDFs: browsers won't show them with it.
+	@not_pdf not path *.pdf
+	header @not_pdf Content-Security-Policy "sandbox allow-scripts allow-downloads"
+	header X-Content-Type-Options nosniff
+}

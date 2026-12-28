@@ -18,7 +18,7 @@ How the server and the `tdata` client work inside. To run a server, see the
 ## Overview
 
 ```
-client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀── rclone (WebDAV/HTTP) ◀── reverse proxy or Caddy (HTTPS) ◀── browsers, drives
+client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀── rclone (WebDAV/HTTP) ◀── web (headers) ◀── reverse proxy or Caddy (HTTPS) ◀── browsers, drives
                  data/git/repositories/<repo>.git   (content shared via reflink/hard link)
 ```
 
@@ -34,13 +34,14 @@ client ──ssh──▶ gitolite ── hooks ──▶ data/www/<repo> ◀─
 
 ## Server image and containers
 
-[compose.yaml](../compose.yaml) has three services:
+[compose.yaml](../compose.yaml) has four services:
 
 | Service | Image | Does |
 |---|---|---|
 | `gitolite` | `ghcr.io/coo-detectors/coo_dataserver` (built from [Containerfile](../Containerfile)) | sshd + gitolite + git-annex, the hooks and the checkout worker |
 | `webdav` | `docker.io/rclone/rclone:1.76.1` (pinned) | serves `data/www` read-only |
-| `caddy` | `caddy` (only with `--profile caddy`) | HTTPS with Let's Encrypt, in front of rclone |
+| `web` | `caddy` | plain HTTP in front of rclone; adds security headers |
+| `caddy` | `caddy` (only with `--profile caddy`) | HTTPS with Let's Encrypt, in front of `web` |
 
 The server image is `fedora-minimal` (release set by the `FEDORA_VERSION`
 build arg, default 45) with Fedora's `gitolite3`, `git-annex`,
@@ -175,7 +176,8 @@ step with each bare repo:
   Pushes never wait for a refresh.
 - **Refresh:** fetch from the bare repo, check out the branch (repo config
   `httpshare.branch`, else the repo's HEAD, else `main`, else `master`;
-  `synced/<branch>` is used if newer), then `git annex get --from origin`.
+  `synced/<branch>` is used if it has everything
+  `<branch>` has), then `git annex get --from origin`.
   The web copy is `annex.private` (it never appears in the dataset's
   location log) and `annex.thin`.
 - **Retries:** if content that the server has couldn't be fetched (e.g. the
@@ -183,7 +185,7 @@ step with each bare repo:
   next `all` tries again. With `RESYNC_INTERVAL=0` that is the next restart
   or admin change.
 - **Cheap periodic checks:** `all` compares a fingerprint of each repo
-  (refs, `httpshare.*` config, git-annex branch and journal) with the one
+  (HEAD, refs, `httpshare.*` config, git-annex branch and journal) with the one
   saved at the last refresh, and only refreshes repos that changed. This
   catches content sent with a bare `git annex copy --to` when no hook fired.
 - **Cleanup:** once per `DROP_UNUSED_INTERVAL` per repo, old file versions
@@ -225,10 +227,12 @@ the git push, so this doesn't happen with it.
   --copy-links --exclude=.git* --dir-cache-time=15s --disable-zip`, with
   `data/www` and `data/auth` mounted read-only. It follows annex links,
   hides `.git*`, refuses writes, and re-reads `htpasswd` when it changes.
-- It publishes plain HTTP on `${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}`, for
+- rclone isn't published. The `web` service ([server/Caddyfile.web](../server/Caddyfile.web))
+  passes everything to it, adds security headers to the replies (rclone and
+  DSM's proxy can't), and publishes plain HTTP on `${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}`, for
   a reverse proxy on the same host. HTTPS is the proxy's job, or Caddy's
   with `--profile caddy` ([server/Caddyfile](../server/Caddyfile): reverse
-  proxy to rclone plus an HSTS header; logins are still checked by rclone).
+  proxy to `web` plus an HSTS header; logins are still checked by rclone).
 - **Web logins** are gitolite user names. Each user sets their own password
   with gitolite's `htpasswd` command over ssh (patched to bcrypt, see
   above); `tdata web-password` wraps it. bcrypt cost is `htpasswd`'s default
@@ -389,6 +393,13 @@ first start: a server first started with an older image keeps its
 
 ## Security notes
 
+- Datasets can hold web pages with scripts, written by any uploader. The
+  `web` service sends `Content-Security-Policy: sandbox` (except for PDFs), so
+  browsers don't let them act as the server's host name, which on the
+  DiskStation is also DSM's. They can still show whatever they like, such as a
+  false login form.
+- `tdata` puts a file name in a command it tells people to paste only if the
+  name is made of characters that no shell changes (`SAFE_NAME`).
 - A dataset can ask git-annex to switch on special remotes, and those can run
   programs. So every `git annex init`, here and in `tdata`, has
   `--no-autoenable` (git-annex 10.20220624 or newer). `annex-untrust-new`
@@ -409,7 +420,7 @@ first start: a server first started with an older image keeps its
   addresses (rootful Docker, e.g. the DiskStation) they could be turned back
   on; that needs an image change.
 - Web passwords: bcrypt at cost 5, cheap to check per WebDAV request but
-  weaker if `htpasswd` leaked. rclone's port must never be published beyond
+  weaker if `htpasswd` leaked. The plain HTTP port must never be published beyond
   the host: it's plain HTTP.
 - `gitolite-admin` is readable only by the admin; the dataset wildcard rule
   would otherwise match it.

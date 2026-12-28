@@ -360,6 +360,38 @@ class TestSshSetting(unittest.TestCase):
                          "from-env")
 
 
+class TestClashMessage(unittest.TestCase):
+    """People paste the commands in it, whatever other people's files are
+    called."""
+
+    def message(self, *names, main="origin/main"):
+        return Tdata._clash_message("/d", main, dict.fromkeys(names, True))
+
+    def test_ordinary_names_get_a_command(self):
+        for name in ("a.txt", "dir/a b.txt", "scan_Ω (2)+x=1,@5-é.txt"):
+            self.assertIn(f'  git checkout origin/main -- "{name}"\n',
+                          self.message(name))
+
+    def test_names_a_shell_would_change_do_not(self):
+        for name in ('a"b', "a'b", "a$b", "a`b", "a%b", "a!b", "a^b", "a&b",
+                     "a|b", "a;b", "a\\b", "a\nb", "a\x1bb", "a\u202eb",
+                     "a*b", "a<b"):
+            with self.subTest(name=name):
+                text = self.message("good.txt", name)
+                self.assertIn('-- "good.txt"\n', text)
+                self.assertEqual(text.count("git checkout"), 2)
+                self.assertIn("git checkout origin/main -- FILE", text)
+                self.assertNotIn(f'"{name}"', text)
+                self.assertNotRegex(text, r"[\x00-\x09\x0b-\x1f\u202e]")
+                self.assertIn("  a", text)          # but it is named
+
+    def test_deleted_files_and_branch_names(self):
+        text = Tdata._clash_message("/d", "origin/main", {"a$b": False})
+        self.assertIn("git rm -q -- FILE", text)
+        self.assertNotIn("$(x)", self.message(
+            "a", main="origin/m$(x)").partition("run in")[2])
+
+
 class TestEncoding(unittest.TestCase):
     """git, git-annex and the server use UTF-8. Python would use Windows'
     own code page there unless told otherwise."""
