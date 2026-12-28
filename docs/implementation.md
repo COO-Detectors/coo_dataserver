@@ -9,6 +9,7 @@ How the server and the `tdata` client work inside. To run a server, see the
 - [Data layout](#data-layout)
 - [gitolite: access and our additions](#gitolite-access-and-our-additions)
 - [The web copy (annex-checkout)](#the-web-copy-annex-checkout)
+- [Bringing in repositories (adopt-dataset)](#bringing-in-repositories-adopt-dataset)
 - [Web side: rclone, logins, HTTPS](#web-side-rclone-logins-https)
 - [HTTP-only folders](#http-only-folders)
 - [The client (tdata)](#the-client-tdata)
@@ -220,6 +221,27 @@ step with each bare repo:
 A file whose content hasn't reached the server yet is a broken link in the
 web copy (HTTP 404) until it arrives. `tdata` always sends content before
 the git push, so this doesn't happen with it.
+
+## Bringing in repositories (adopt-dataset)
+
+[server/adopt-dataset](../server/adopt-dataset) turns an existing bare
+git-annex repository into a dataset. It runs as root in the container.
+
+- **The original is only read.** Everything happens to a copy in
+  `data/git/.adopt/`, which neither gitolite nor the worker looks at. It's
+  moved into `repositories/` in one step once all checks have passed, and
+  deleted otherwise.
+- **Checks:** `rsync -c` compares copy and original; `git fsck`; `git annex
+  fsck`. The last one also fails for content that was never there, so
+  the script looks at whether it moved anything to `annex/bad`.
+- **Names:** gitolite's PRE_CREATE trigger doesn't run here, so the script
+  has the rules of `NewDataset.pm` and `annex-checkout` itself. Keep the
+  three in step.
+- **Not taken over:** the original's hooks, `core.hooksPath` (git would
+  ignore gitolite's `update` hook) and the `gl-perms` of another gitolite.
+- **Same UUID:** the dataset keeps the original's git-annex UUID, so existing
+  location records stay right. That's why the original mustn't be used
+  any more, and why a UUID that's already on the server is refused.
 
 ## Web side: rclone, logins, HTTPS
 

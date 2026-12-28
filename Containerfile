@@ -38,11 +38,11 @@ RUN cd /usr/local/share/coo-dataserver/local \
        /usr/share/gitolite3/commands/git-annex-shell commands/ \
  && git apply --verbose ../patches/*.patch
 COPY server/annex-checkout server/annex-untrust-new server/annex-unsafe-links \
-        /usr/local/bin/
+        server/adopt-dataset /usr/local/bin/
 COPY server/sshd_config /etc/ssh/sshd_config
 COPY server/entrypoint.sh /usr/local/sbin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/annex-checkout /usr/local/bin/annex-untrust-new \
-        /usr/local/bin/annex-unsafe-links \
+        /usr/local/bin/annex-unsafe-links /usr/local/bin/adopt-dataset \
         /usr/local/sbin/entrypoint.sh \
         /usr/local/share/coo-dataserver/local/commands/* \
         /usr/local/share/coo-dataserver/local/hooks/common/* \

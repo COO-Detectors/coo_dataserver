@@ -19,12 +19,14 @@ tests, CI and releases, and what's been tested. How it works inside is in
 |---|---|
 | `Containerfile` | server image (fedora-minimal + gitolite3 + git-annex + sshd) |
 | `compose.yaml` | the services: gitolite, rclone (webdav), web (headers), optional Caddy for HTTPS |
+| `compose.adopt.yaml` | override: show the server a folder of existing repositories, for `adopt-dataset` |
 | `compose.build.yaml` | override: build the server image from this checkout instead of pulling it |
-| `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout` and its helper scripts, `Caddyfile` (HTTPS), `Caddyfile.web` (headers) |
+| `server/` | `entrypoint.sh`, `sshd_config`, the web-copy worker `annex-checkout` and its helper scripts, `adopt-dataset`, `Caddyfile` (HTTPS), `Caddyfile.web` (headers) |
 | `gitolite/` | `gitolite.rc`, initial `gitolite.conf` and `roles.conf`; `local/` = gitolite `LOCAL_CODE` (commands, hooks, triggers); `patches/` = our changes to gitolite's own commands |
 | `client/` | the `coo-tdata` Python package: `src/tdata/{core,cli,gui}.py`, unit tests in `client/tests/` |
 | `tests/test_server.py` | integration test: real image, real compose file, two layers of users |
 | `tests/test_annex_checkout.py` | the web-copy worker on its own: what it may change or delete |
+| `tests/test_adopt_dataset.py` | `adopt-dataset` on its own: what it refuses, and that a refusal changes nothing |
 | `tests/test_gitolite_local.py` | our gitolite triggers and `remove-user` on their own |
 | `docs/` | user, admin, deployment, implementation and development docs |
 | `.github/workflows/` | `tests.yml` (every push and PR), `release.yml` (`v*` tags) |
@@ -83,6 +85,13 @@ stand-ins for gitolite; bash, perl and git), also part of the command below:
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_gitolite*' -v
+```
+
+**Tests of `adopt-dataset`** (with stand-ins for git-annex, gitolite and
+rsync; bash, perl, git and util-linux), also part of the command below:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_adopt*' -v
 ```
 
 **Server integration test** (Linux with podman, podman-compose, git,
@@ -239,6 +248,9 @@ podman with SELinux on, git-annex 10.20261208 on the client):
 - HTTP-only folders: clone/checkout/push get the HTTPS-only message;
   `tdata list` shows "web only", also with a git repository inside;
 - content the web copy couldn't fetch is fetched by the next re-sync;
+- `adopt-dataset`: an existing bare repository becomes a dataset (checkout,
+  update, web copy, forced push denied) and the original is unchanged; one
+  with a changed byte is refused and leaves nothing behind;
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for
   owners; Create asks first, and Cancel changes nothing.
 - `tdata checkout` prints the download size from git-annex's keys before
@@ -266,8 +278,9 @@ podman-compose), filesystems without reflinks.
 
 - Deploy on the DiskStation and test there (see the deployment guide's
   "Not tested yet").
-- `adopt-dataset` helper (and integration test) for bringing in existing
-  bare repos; the manual steps are in the admin guide.
+- Try `adopt-dataset` on the DiskStation: whether copies through the `/adopt`
+  mount share disk blocks there, and `compose.adopt.yaml` itself, which the
+  integration test doesn't use.
 - Backups on the DiskStation (snapshots + Hyper Backup), and a documented
   restore.
 - Re-enable sshd `PerSourcePenalties` where sshd sees real client addresses
