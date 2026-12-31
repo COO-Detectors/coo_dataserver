@@ -17,11 +17,18 @@ SCRIPT = Path(__file__).resolve().parents[1] / "server" / "adopt-dataset"
 
 # 'fsck' treats content that says "damaged" as git-annex does: moves it to
 # annex/bad. 'find' in a bare repository lists what the file 'missing' says.
-FAKE_ANNEX = """#!/bin/sh
+FAKE_ANNEX = r"""#!/bin/sh
 echo "$*" >> "$HOME/annex-calls"
 case $1 in
     init) git config annex.uuid web ;;
-    fsck) f=$(grep -rl damaged annex/objects) || {
+    fsck) [ ! -e "$HOME/crash" ] || { echo "out of memory" >&2; exit 137; }
+          ok=true; [ ! -e "$HOME/unreadable" ] || ok=false
+          [ ! -d annex/objects ] || find annex/objects -type f | while read -r k; do
+              k=$(basename "$k" | sed 's/%/\//g; s/&c/:/g; s/&a/\&/g')
+              printf '{"command":"fsck","key":"%s","success":%s}\n' "$k" $ok
+          done
+          $ok || { echo "input/output error" >&2; exit 1; }
+          f=$(grep -rl damaged annex/objects) || {
               [ ! -e "$HOME/missing" ] || { echo "no known copies"; exit 1; }
               exit 0; }
           mkdir -p annex/bad; chmod -R u+w annex/objects
@@ -92,6 +99,7 @@ class AdoptTest(unittest.TestCase):
             self.git("config", "--global", key, value)
         self.repo(self.repos / "gitolite-admin.git", {
             "keydir/alice@laptop.pub": "k", "keydir/bob.pub": "k"})
+        self.cmd("gitolite", "setup")
         # as an old gitolite-less server might have it
         self.src = self.annex(self.tmp / "old" / "run1.git")
 
@@ -159,7 +167,6 @@ class AdoptTest(unittest.TestCase):
         hook = self.src / "hooks/post-receive"
         hook.write_text("#!/bin/sh\n# old\n")
         (self.src / "gl-perms").write_text("WRITERS mallory\n")
-        self.git("--git-dir", self.src, "config", "core.hooksPath", "/old/hooks")
         before = snapshot(self.src)
         out = self.adopt().stdout
         self.assertEqual(snapshot(self.src), before)
@@ -171,8 +178,7 @@ class AdoptTest(unittest.TestCase):
         self.assertEqual((new / "annex/objects/f87/4d5/KEY/KEY").read_text(), "content")
         self.assertIn("# old", (new / "hooks-before-adoption/post-receive").read_text())
         self.assertNotIn("# old", (new / "hooks/post-receive").read_text())
-        self.assertNotIn("hookspath", self.git(
-            "config", "--file", new / "config", "--list").lower())
+        self.assertIn("(1 file contents checked)", out)
         self.assertEqual((self.www / "run1/a.txt").read_text(), "1\n")
         self.assertFalse((self.home / ".adopt").exists())
         self.assertRegex((self.home / "annex-calls").read_text(), "(?m)^fsck ")
@@ -233,6 +239,88 @@ class AdoptTest(unittest.TestCase):
         p = self.adopt(check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("isn't ready", p.stdout)
+        # but nobody can push without the server's checks
+        for hook in ("update", "post-receive"):
+            self.assertTrue(os.access(self.repos / "run1.git/hooks" / hook, os.X_OK))
+
+    def test_needs_the_servers_hooks(self):
+        (self.repos / "gitolite-admin.git/hooks/update").unlink()
+        self.refused("'update' hook is missing")
+
+    def test_content_check_that_stops_early(self):
+        (self.home / "crash").touch()
+        out = self.refused("didn't check 1 file content(s), e.g. KEY")
+        self.assertIn("code 137", out)
+        self.assertIn("out of memory", out)
+
+    def test_content_that_cant_be_read(self):
+        (self.home / "unreadable").touch()
+        self.assertIn("input/output error",
+                      self.refused("didn't check 1 file content(s)"))
+
+    def test_keys_with_special_characters(self):
+        name = "URL--http&c%%example.org%a&ab"   # URL--http://example.org/a&b
+        d = self.src / "annex/objects/abc/def" / name
+        d.mkdir(parents=True)
+        (d / name).write_text("x")
+        (d / f"{name}.lck").touch()              # not content
+        self.assertIn("(2 file contents checked)", self.adopt().stdout)
+
+    def test_without_content(self):
+        d = self.src / "annex/objects/f87/4d5/KEY"
+        d.chmod(0o755)
+        shutil.rmtree(self.src / "annex")
+        d.mkdir(parents=True)                    # for the cleanup
+        self.assertIn("(0 file contents checked)", self.adopt().stdout)
+
+    # ---- what isn't taken over ----
+
+    def test_settings(self):
+        for key, value in (("core.hooksPath", "/old/hooks"),
+                           ("extensions.worktreeConfig", "true"),
+                           ("annex.freezecontent-command", "evil"),
+                           ("annex.tune.objecthash1", "true"),
+                           ("remote.s3.annex-externaltype", "evil"),
+                           ("url.https://me:secret@host/.insteadOf", "x:"),
+                           ("httpshare.enabled", "false")):
+            self.git("--git-dir", self.src, "config", key, value)
+        (self.src / "config.worktree").write_text("[core]\n\thooksPath = /old\n")
+        out = self.adopt().stdout
+        new = self.repos / "run1.git"
+        self.assertEqual(
+            sorted(self.git("config", "--file", new / "config", "--name-only",
+                            "--list").split()),
+            ["annex.tune.objecthash1", "annex.uuid", "core.bare",
+             "core.filemode", "core.repositoryformatversion"])
+        self.assertEqual(self.git("--git-dir", new, "rev-parse", "--git-path",
+                                  "hooks"), str(new / "hooks"))
+        self.assertTrue((self.www / "run1/a.txt").exists())
+        for name in ("core.hookspath", "annex.freezecontent-command",
+                     "httpshare.enabled", "url.(address).insteadof",
+                     "config.worktree"):
+            self.assertIn(name, out)
+        self.assertNotIn("secret", out)
+        old = new / "config-before-adoption"
+        self.assertEqual(old.read_text(), (self.src / "config").read_text())
+        self.assertEqual(old.stat().st_mode & 0o777, 0o600)
+
+    def test_says_which_copies_stop_counting(self):
+        work = self.tmp / "log"
+        self.git("clone", "-q", "-b", "git-annex", self.src, work)
+        (work / "uuid.log").write_text(
+            "uuid-1 old server timestamp=1s\nu-lab lab pc timestamp=1s\n"
+            "u-tape tape timestamp=1s\n")
+        (work / "trust.log").write_text("u-tape ? timestamp=2s\n")
+        self.git("-C", work, "add", "-A")
+        self.git("-C", work, "commit", "-qm", "x")
+        self.git("-C", work, "push", "-q")
+        out = self.adopt("--dry-run").stdout
+        self.assertIn("  u-lab  lab pc\n", out)
+        self.assertNotIn("tape", out)
+        self.assertNotIn("old server", out)
+        with (self.tmp / "env").open("a") as f:
+            f.write("UNTRUST_NEW_COPIES=false\n")
+        self.assertNotIn("lab pc", self.adopt().stdout)
 
     # ---- sources it can't take ----
 

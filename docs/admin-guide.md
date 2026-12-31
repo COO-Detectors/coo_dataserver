@@ -304,19 +304,30 @@ the same disks as the original, and usually shares disk blocks with it.
    sets the default branch if the original's isn't the right one.
 4. **Do it:** the same command without `--dry-run`. It reads everything
    several times, so big datasets take a while.
-5. **Try the dataset:** `tdata checkout`, and the web side.
-6. **Make the original read-only and stop using it.** It has the same
+5. **Keep counting real backups.** Under `copies:` it lists the copies that
+   git-annex knows of but nobody ever set a trust level for. The server marks
+   them untrusted at the next push, as it does with every copy it wasn't told
+   about (see [trust](#copies-and-trust-full-copies-daq-machines)). If one of them is
+   a real, complete copy, say so:
+   ```bash
+   docker compose exec -u git gitolite bash
+   cd ~/repositories/run1.git
+   git annex semitrust "lab-pc (backup)"      # or its UUID
+   ```
+   This also works later, after it was marked untrusted.
+6. **Try the dataset:** `tdata checkout`, and the web side.
+7. **Make the original read-only and stop using it.** It has the same
    git-annex ID as the dataset, so git-annex can't tell the two apart, and
    its records go wrong if both are used. Delete it only when the server's
    `data/git` is backed up elsewhere.
-7. When all are done, take the folder away again: `docker compose up -d`.
+8. When all are done, take the folder away again: `docker compose up -d`.
 
 Start with one small, unimportant dataset.
 
 What it checks: the name and owner (the same rules as for new datasets),
 that the original is complete by itself and not already on the server, free
 space, that the copy is identical, the history (`git fsck`) and every file's
-content (`git annex fsck`).
+content (`git annex fsck`, which must report success for each one).
 
 What it says:
 
@@ -337,6 +348,13 @@ What it says:
   weren't complete before either; look for them in other copies.
 - **`damaged content`:** the named files don't match their checksums. Repair
   the original from another copy first.
+- **`didn't check N file content(s)`:** `git annex fsck` stopped early, couldn't
+  read the files, or doesn't know them. What it said is shown below that; if
+  that doesn't help, run `git annex fsck` in a copy of the original.
+- **`settings:`** git settings of the original that aren't used, such as its
+  remotes. They're kept in the dataset's `config-before-adoption`. If
+  `httpshare.enabled` is among them, the dataset will be on the web side
+  unless you turn that off in `gitolite.conf` *before* adopting it.
 - **`hooks:`** the original's own hooks aren't used. They're kept in the
   dataset's `hooks-before-adoption/`.
 

@@ -23,6 +23,7 @@ later ones build on earlier ones, like a real user session would.
 
 import base64
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -1265,6 +1266,9 @@ class ServerTest(unittest.TestCase):
         # the push first: 'copy' adds to the git-annex branch over there
         alice.git("push", "-q", "origin", "main", "git-annex", cwd=work)
         alice.git("annex", "copy", "--to", "origin", cwd=work)
+        # settings that aren't taken over
+        alice.git("config", "httpshare.enabled", "false", cwd=old)
+        alice.git("config", "core.hooksPath", "/nowhere", cwd=old)
         content = [p for p in (old / "annex/objects").rglob("*")
                    if p.is_file() and p.stat().st_size == 150_000]
         self.assertEqual(len(content), 1)
@@ -1294,6 +1298,7 @@ class ServerTest(unittest.TestCase):
         out = adopt("--dry-run", "--owner", "alice", "/data/incoming/old.git",
                     "adopted").stdout
         self.assertIn("nothing was changed", out)
+        self.assertRegex(out, "(?m)^  [0-9a-f-]{36}  old laptop")
         for path in ("repositories/adopted.git", ".adopt"):
             self.assertNotEqual(S.exec("test", "-e", f"/data/git/{path}",
                                        check=False).returncode, 0, path)
@@ -1301,6 +1306,10 @@ class ServerTest(unittest.TestCase):
         out = adopt("--owner", "alice", "/data/incoming/old.git",
                     "adopted").stdout
         self.assertIn("done:", out)
+        self.assertIn("(1 file contents checked)", out)
+        # as in the admin guide: go on counting that copy
+        S.exec("sh", "-c", "cd /data/git/repositories/adopted.git && "
+               "git annex semitrust 'old laptop'")
         self.assertEqual(before, (files(old), files(bad)))
         self.assertEqual(S.exec(
             "find", "/data/git/repositories/adopted.git", "!", "-user", "git"
@@ -1317,6 +1326,10 @@ class ServerTest(unittest.TestCase):
         alice.tdata("-C", "adopted", "update", "-m", "more")
         wait_for(lambda: S.web("/adopted/more.txt")[1] == b"more\n", 60,
                  "the update to reach the web copy")
+        trust = json.loads(alice.git("annex", "info", "--fast", "--json",
+                                     cwd=d).stdout)
+        self.assertTrue([r for r in trust["semitrusted repositories"]
+                         if "old laptop" in r["description"]], trust)
         p = alice.git("push", "--force", "origin", "HEAD~1:main", cwd=d,
                       check=False)
         self.assertNotEqual(p.returncode, 0)

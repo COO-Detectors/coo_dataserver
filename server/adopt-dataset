@@ -84,6 +84,26 @@ if git config --file "$src/config" --get-regexp '^include(if)?\.' >/dev/null; th
     die "$src/config includes other files; put those settings into it, in a copy of the repository"
 fi
 
+# Only the settings that say how the repository is stored are taken over.
+# Others could switch off the server's hooks (core.hooksPath), name programs to
+# run (annex.*-command, special remotes) or keep it off the web side.
+keep='^(core\.(repositoryformatversion|filemode|bare)|annex\.(uuid|version|tune\..*)'
+keep+='|extensions\.(objectformat|compatobjectformat|refstorage))$'
+config=() dropped=()
+while IFS= read -r -d '' entry; do
+    key=${entry%%$'\n'*}
+    value=true          # what a setting without '=' means
+    [[ $entry != *$'\n'* ]] || value=${entry#*$'\n'}
+    if [[ $key =~ $keep ]]; then
+        config+=("$key" "$value")
+    else
+        # only names, and no addresses: there can be passwords in them
+        [[ $key != *://* ]] || key="${key%%.*}.(address).${key##*.}"
+        dropped+=("$key")
+    fi
+done < <(git config --file "$src/config" --null --list)
+[ ! -e "$src/config.worktree" ] || dropped+=("everything in config.worktree")
+
 has_branch() { in_src rev-parse -q --verify "refs/heads/$1^{commit}" >/dev/null; }
 if [ -n "$branch" ]; then
     has_branch "$branch" || die "$src has no branch '$branch'"
@@ -111,6 +131,12 @@ while IFS= read -r k; do
     [ "${k%@*}" != "$owner" ] || found=true
 done <<< "$keys"
 $found || die "there is no user '$owner' (add their key first, with ukm)"
+
+# The server's hooks (links that are the same in every repository).
+hook_dir=$REPO_BASE/gitolite-admin.git/hooks
+for h in update post-receive; do
+    [ -x "$hook_dir/$h" ] || die "the server's '$h' hook is missing; restart the server"
+done
 
 creator_of() { tr -d '[:space:]' < "$1/gl-creator" 2>/dev/null || true; }
 # Files that aren't in a web copy (the same rule as in annex-checkout).
@@ -190,6 +216,21 @@ while IFS= read -r -d '' h; do hooks+=("${h##*/}"); done < <(
     find "$src/hooks" -mindepth 1 ! -name '*.sample' -print0 2>/dev/null)
 [ ${#hooks[@]} -eq 0 ] ||
     say "hooks:   not used on the server, kept in hooks-before-adoption/: ${hooks[*]}"
+[ ${#dropped[@]} -eq 0 ] ||
+    say "settings: not used on the server, kept in config-before-adoption: ${dropped[*]}"
+# annex-untrust-new will untrust these at the next push.
+if [ "${UNTRUST_NEW_COPIES:-true}" = true ]; then
+    annex_log() { in_src cat-file -p "refs/heads/git-annex:$1" 2>/dev/null || true; }
+    copies=$(awk -v self="$uuid" '
+        NR == FNR { known[$1]; next }
+        NF && $1 != self && !($1 in known) {
+            u = $1; sub(/^[^ ]+ */, ""); sub(/ *timestamp=[^ ]*$/, ""); name[u] = $0 }
+        END { for (u in name) print "  " u "  " name[u] }
+        ' <(annex_log trust.log; echo "$uuid") <(annex_log uuid.log) | sort)
+    [ -z "$copies" ] || say "copies:  these won't count as backups any more, unless you say so (see the
+         admin guide, \"Bringing in existing repositories\"):
+$copies"
+fi
 if $dry_run; then
     say "dry run: everything above is fine; nothing was changed"
     exit 0
@@ -211,13 +252,20 @@ if [ -d "$copy/hooks" ]; then
     mv "$copy/hooks" "$copy/hooks-before-adoption"
 fi
 mkdir "$copy/hooks"
+# Already now, so that nobody can push without them once it's in place.
+cp -P "$hook_dir/update" "$hook_dir/post-receive" "$copy/hooks/"
 # Rights and settings from another gitolite don't apply here.
 rm -f "$copy/gl-perms" "$copy/gl-conf"
 printf '%s\n' "$owner" > "$copy/gl-creator"
-# With this set, git would ignore the server's hooks, which check who may push.
-git config --file "$copy/config" --unset-all core.hooksPath || true
+for f in config config.worktree; do
+    [ ! -e "$copy/$f" ] || mv "$copy/$f" "$copy/$f-before-adoption"
+done
+for ((i = 0; i < ${#config[@]}; i += 2)); do
+    git config --file "$copy/config" --add "${config[i]}" "${config[i+1]}"
+done
 # The web side reads the content as another user.
 chmod -R a+rX "$copy"
+chmod 0600 "$copy"/config*-before-adoption
 give_to_git "$stage"
 # as_git must be able to reach it, and git won't work in others' folders
 in_copy() { (cd "$copy" && as_git "$@"); }
@@ -229,19 +277,37 @@ out=$(in_copy git fsck --full --no-dangling --no-progress 2>&1) ||
 $(tail -n 20 <<< "$out")"
 
 say "checking every file's content (git annex fsck; this reads everything)..."
-count() { [ ! -d "$1" ] || find "$1" -type f ! -name '*.lck' | wc -l; }
-content() { count "$copy/annex/objects"; }
-bad() { count "$copy/annex/bad"; }
+# The names of the content files: annex/objects/xxx/yyy/KEY/KEY
+content() {
+    [ ! -d "$copy/annex/objects" ] || find "$copy/annex/objects" -type f \
+        -regex '.*/\([^/]*\)/\1' -printf '%f\n' | LC_ALL=C sort -u
+}
+bad() { [ ! -d "$copy/annex/bad" ] || find "$copy/annex/bad" -type f | wc -l; }
 before=$(content) bad_before=$(bad)
 # It also fails for content that was never here, e.g. old versions, which is
 # no reason to stop. What it does with damaged content is move it to
-# annex/bad, so look at that.
+# annex/bad, so look at that. (semitrust: in case the original was marked
+# untrusted, which fsck would report for every file.)
 rc=0
-out=$(in_copy git annex fsck --quiet --numcopies=1 --mincopies=1 2>&1) || rc=$?
+out=$( { in_copy git annex fsck --json --numcopies=1 --mincopies=1 \
+    --semitrust=here > "$stage/fsck"; } 2>&1) || rc=$?
 if [ "$(bad)" != "$bad_before" ] || [ "$(content)" != "$before" ]; then
     die "git annex fsck found damaged content; nothing was changed:
 $(tail -n 20 <<< "$out")"
 fi
+# Don't take its word for it: it may have stopped early. It must have reported
+# success for each content file. (Its names for them are those of the keys; the
+# files' names have some characters replaced.)
+unchecked=$(LC_ALL=C comm -23 <(printf '%s' "${before:+$before$'\n'}") <(
+    perl -ne 'next unless /"success":true/ and /"key":"((?:[^"\\]|\\.)*)"/;
+        $_ = $1; s/\\u([0-9a-fA-F]{4})/chr hex $1/ge; s/\\(.)/$1/g;
+        s/&/&a/g; s/%/&s/g; s/:/&c/g; s{/}{%}g; print "$_\n"' "$stage/fsck" |
+    LC_ALL=C sort -u))
+[ -z "$unchecked" ] ||
+    die "git annex fsck didn't check $(wc -l <<< "$unchecked") file content(s), e.g. $(
+        head -n 1 <<< "$unchecked"); nothing was changed. It ended with code $rc and said:
+$(tail -n 20 <<< "$out")"
+checked=$(grep -c . <<< "$before" || true)
 [ "$rc" -eq 0 ] || say "note: git annex fsck reported (no damaged content):
 $(tail -n 20 <<< "$out" | sed 's/^/  /')"
 missing=$(in_copy git annex find --branch="$branch" --not --in=here) ||
@@ -255,9 +321,10 @@ missing=$(in_copy git annex find --branch="$branch" --not --in=here) ||
 dest=$REPO_BASE/$name.git
 as_git mkdir -p "$(dirname "$dest")"
 [ ! -e "$dest" ] || die "somebody created '$name' in the meantime; nothing was changed"
-mv -T "$copy" "$dest"
-say "in place; installing the server's hooks..."
 again="the dataset is in place, but isn't ready: run 'gitolite setup' as git, or restart the server"
+trap 'say "adopt-dataset: interrupted; $again" >&2; exit 130' INT TERM
+mv -T "$copy" "$dest"
+say "in place; telling gitolite about it..."
 as_git gitolite setup || die "$again"
 for h in update post-receive; do
     [ -x "$dest/hooks/$h" ] || die "hook '$h' is missing: $again"
@@ -268,6 +335,6 @@ sed 's/^/  /' <<< "$out"
 [[ $out != *ERROR* ]] ||
     say "note: the web copy isn't complete (see above); the server will try again"
 
-say "done: $src is now the dataset '$name' (${before:-0} file contents checked)"
+say "done: $src is now the dataset '$name' ($checked file contents checked)"
 say "The original is unchanged. Make it read-only and stop using it: git-annex"
 say "can't tell it from the copy (both have UUID $uuid)."
