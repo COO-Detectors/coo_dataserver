@@ -232,13 +232,18 @@ git-annex repository into a dataset. It runs as root in the container.
   moved into `repositories/` in one step once all checks have passed, and
   deleted otherwise.
 - **Checks:** `rsync -c` compares copy and original; `git fsck`; `git annex
-  fsck`. The last one also fails for content that was never there, so
-  the script looks at whether it moved anything to `annex/bad`.
+  fsck`. The last one also fails for content that was never there, so its
+  exit code says little. Instead, it must not have moved anything to
+  `annex/bad`, and must have reported success for every content file.
 - **Names:** gitolite's PRE_CREATE trigger doesn't run here, so the script
   has the rules of `NewDataset.pm` and `annex-checkout` itself. Keep the
   three in step.
-- **Not taken over:** the original's hooks, `core.hooksPath` (git would
-  ignore gitolite's `update` hook) and the `gl-perms` of another gitolite.
+- **Not taken over:** the original's hooks, the `gl-perms` of another
+  gitolite, and all git settings except those that say how the repository is
+  stored. Others could make git ignore gitolite's `update` hook
+  (`core.hooksPath`) or name programs to run.
+- **Hooks first:** the copy gets the server's `update` and `post-receive`
+  hooks before it's moved into place, so it never accepts a push without them.
 - **Same UUID:** the dataset keeps the original's git-annex UUID, so existing
   location records stay right. That's why the original mustn't be used
   any more, and why a UUID that's already on the server is refused.

@@ -250,7 +250,9 @@ podman with SELinux on, git-annex 10.20261208 on the client):
 - content the web copy couldn't fetch is fetched by the next re-sync;
 - `adopt-dataset`: an existing bare repository becomes a dataset (checkout,
   update, web copy, forced push denied) and the original is unchanged; one
-  with a changed byte is refused and leaves nothing behind;
+  with a changed byte is refused and leaves nothing behind; the original's
+  hooks path and web setting aren't taken over; a copy marked semitrusted
+  afterwards stays so;
 - GUI (Xvfb): Create/Update greyed with the reason for readers, on for
   owners; Create asks first, and Cancel changes nothing.
 - `tdata checkout` prints the download size from git-annex's keys before
